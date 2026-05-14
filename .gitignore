@@ -1,0 +1,6 @@
+node_modules/
+dist/
+assets/
+*.blend
+*.blend1
+.DS_Store

@@ -1,0 +1,23 @@
+{
+  "name": "asteroid-carrier-incremental",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Single-player 3D incremental mining game set in an asteroid belt",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "type-check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "cannon-es": "^0.20.0",
+    "howler": "^2.2.4",
+    "three": "^0.168.0"
+  },
+  "devDependencies": {
+    "@types/howler": "^2.2.11",
+    "@types/three": "^0.168.0",
+    "typescript": "^5.4.0",
+    "vite": "^5.2.0"
+  }
+}
