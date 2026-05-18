@@ -29,9 +29,10 @@ export interface DroneStats {
 }
 
 // ── Timing constants ─────────────────────────────────────────────────────────
-const ELEVATE_DURATION = 1.1;
-const WARMUP_DURATION  = 2.2;
-const LAUNCH_DURATION  = 0.38;
+/** Speed (units/s) of the straight ballistic phase immediately after muzzle exit. */
+const BULLET_SPEED          = 140;
+/** How long (seconds) the drone flies straight before curving toward the asteroid. */
+const BULLET_PHASE_DURATION = 0.35;
 
 /** Arc-length-parameterised Δt/s for a cubic Bézier. */
 function curveSpeed(curve: THREE.CubicBezierCurve3, speed: number): number {
@@ -59,7 +60,7 @@ function pickName(): string {
 // ── Module-level scratch objects — avoid per-frame allocations ───────────────
 const _dummy    = new THREE.Object3D();
 const _tmpEuler = new THREE.Euler();
-// Pre-computed "face bow" quaternion (yaw π)
+// Pre-computed "face bow" quaternion (yaw π — nose toward -Z)
 const _FACE_BOW = (() => {
   _tmpEuler.set(0, Math.PI, 0);
   return new THREE.Quaternion().setFromEuler(_tmpEuler);
@@ -90,22 +91,22 @@ export class Drone extends Entity {
   // ── Private game state ──────────────────────────────────────────────────
   private target: Asteroid | null = null;
 
-  private readonly stationBelowPos = new THREE.Vector3();
   private readonly stationPadPos   = new THREE.Vector3();
-  private readonly stationBowPos   = new THREE.Vector3();
 
-  private elevateTimer   = 0;
-  private warmupTimer    = 0;
-  private launchTimer    = 0;
   private miningTimer    = 0;
   private miningOrbitAng = 0;
   private unloadTimer    = 0;
   private landTimer      = 0;
 
-  private outCurve:    THREE.CubicBezierCurve3 | null = null;
-  private retCurve:    THREE.CubicBezierCurve3 | null = null;
-  private flightT      = 0;
-  private flightDtPerS = 0;
+  private outCurve:         THREE.CubicBezierCurve3 | null = null;
+  private retCurve:         THREE.CubicBezierCurve3 | null = null;
+  private flightT           = 0;
+  private flightDtPerS      = 0;
+  private flyOutBoostTimer  = 0;
+  /** Ballistic exit velocity (world units/s) — set at launch, zeroed when curve begins. */
+  private readonly bulletVel = new THREE.Vector3();
+  /** True while drone is in straight-line ballistic phase after tube exit. */
+  private bulletPhase        = false;
 
   constructor(stats?: Partial<DroneStats>) {
     super('drone');
@@ -127,21 +128,30 @@ export class Drone extends Entity {
     padPos:       THREE.Vector3,
     bowPos:       THREE.Vector3,
   ): void {
-    this.target = target;
-    this.oreAmount = 0;
-    this.stationBelowPos.copy(belowDeckPos);
-    this.stationPadPos.copy(padPos);
-    this.stationBowPos.copy(bowPos);
+    // Legacy path — kept for any callers that still pass tube positions.
+    // Delegates to fireDirect using padPos as the spawn position.
+    void belowDeckPos; void bowPos;
+    this.fireDirect(target, padPos);
+  }
 
-    this.position.copy(belowDeckPos);
+  /**
+   * Instant launch — drone spawns at muzzlePos and immediately begins
+   * the ballistic fly-out phase toward the target. No warmup, no elevating.
+   */
+  fireDirect(target: Asteroid, muzzlePos: THREE.Vector3): void {
+    this.target    = target;
+    this.oreAmount = 0;
+    this.stationPadPos.copy(muzzlePos);
+
+    this.position.copy(muzzlePos);
     this.quaternion.copy(_FACE_BOW);
     this.visualScale        = 1;
-    this.visible            = false;
+    this.visible            = true;
     this.afterburnerOpacity = 0;
+    this.engineGlow         = 1.0;
 
-    this.elevateTimer = 0;
-    this.state = 'ELEVATING';
     globalEvents.emit('drone:launched', { droneId: this.id });
+    this.beginFlyOut();
   }
 
   // ── Per-frame update ────────────────────────────────────────────────────
@@ -149,14 +159,17 @@ export class Drone extends Entity {
   update(delta: number): void {
     switch (this.state) {
       case 'DOCKED':     this.updateDocked();          break;
-      case 'ELEVATING':  this.updateElevating(delta);  break;
-      case 'WARMUP':     this.updateWarmup(delta);     break;
-      case 'LAUNCHING':  this.updateLaunching(delta);  break;
       case 'FLYING_OUT': this.updateFlyOut(delta);     break;
       case 'MINING':     this.updateMining(delta);     break;
       case 'RETURNING':  this.updateReturn(delta);     break;
       case 'LANDING':    this.updateLanding(delta);    break;
       case 'UNLOADING':  this.updateUnload(delta);     break;
+      // Legacy states — safe no-ops if somehow reached
+      case 'ELEVATING':
+      case 'WARMUP':
+      case 'LAUNCHING':
+        this.beginFlyOut();
+        break;
     }
   }
 
@@ -169,87 +182,31 @@ export class Drone extends Entity {
     this.engineGlow         = 0;
   }
 
-  private updateElevating(delta: number): void {
-    this.elevateTimer += delta;
-    const t     = Math.min(1, this.elevateTimer / ELEVATE_DURATION);
-    const eased = t * t * (3 - 2 * t); // smoothstep
-
-    const y = THREE.MathUtils.lerp(this.stationBelowPos.y, this.stationPadPos.y, eased);
-    this.position.set(this.stationPadPos.x, y, this.stationPadPos.z);
-    this.quaternion.copy(_FACE_BOW);
-    this.visualScale = 1;
-    this.visible     = y > this.stationBelowPos.y + 0.3;
-    this.engineGlow  = 0.2 * t;
-
-    if (t >= 1) { this.elevateTimer = 0; this.warmupTimer = 0; this.state = 'WARMUP'; }
-  }
-
-  private updateWarmup(delta: number): void {
-    this.warmupTimer += delta;
-    const t     = Math.min(1, this.warmupTimer / WARMUP_DURATION);
-    const pulse = 0.5 + 0.5 * Math.sin(Date.now() * 0.010);
-
-    this.position.set(this.stationPadPos.x, this.stationPadPos.y, this.stationPadPos.z);
-    this.quaternion.copy(_FACE_BOW);
-    this.visible = true;
-
-    // Colour transition: orange → amber → blue-white
-    if      (t < 0.55) this.afterburnerColorHex = 0xff6600;
-    else if (t < 0.80) this.afterburnerColorHex = 0xffaa44;
-    else               this.afterburnerColorHex = 0x88aaff;
-
-    this.afterburnerOpacity = Math.min(1, t * 0.85 * (0.7 + pulse * 0.3));
-    this.afterburnerScaleXY = 0.4 + t * 0.7;
-    this.afterburnerScaleZ  = 0.2 + t * 2.8 + pulse * 0.4;
-    this.engineGlow         = t * 0.6 + pulse * 0.2;
-
-    // Engine vibration — grows toward full power
-    if (t > 0.25) {
-      const shake = (t - 0.25) * 0.045;
-      this.position.x += (Math.random() - 0.5) * shake;
-      this.position.z += (Math.random() - 0.5) * shake * 0.4;
-    }
-
-    if (this.warmupTimer >= WARMUP_DURATION) {
-      this.warmupTimer = 0;
-      this.launchTimer = 0;
-      this.state = 'LAUNCHING';
-    }
-  }
-
-  private updateLaunching(delta: number): void {
-    this.launchTimer += delta;
-    const rawT = Math.min(1, this.launchTimer / LAUNCH_DURATION);
-    const ease = rawT * rawT * rawT; // cubic ease-in → explosive
-
-    this.position.set(
-      this.stationPadPos.x,
-      this.stationPadPos.y,
-      THREE.MathUtils.lerp(this.stationPadPos.z, this.stationBowPos.z, ease),
-    );
-    this.quaternion.copy(_FACE_BOW);
-    this.visible = true;
-
-    this.afterburnerColorHex = 0xaaddff;
-    this.afterburnerOpacity  = 1.0;
-    this.afterburnerScaleXY  = 1.3;
-    this.afterburnerScaleZ   = 3.5 + ease * 6.5;
-    this.engineGlow          = 0.8 + ease * 0.2;
-
-    if (this.launchTimer >= LAUNCH_DURATION) {
-      this.launchTimer = 0;
-      this.beginFlyOut();
-    }
-  }
-
   private updateFlyOut(delta: number): void {
+    this.flyOutBoostTimer += delta;
+
+    if (this.bulletPhase) {
+      // Straight-line ballistic — full speed along tube exit direction.
+      this.position.addScaledVector(this.bulletVel, delta);
+      // Keep facing along bullet direction
+      _dummy.position.copy(this.position);
+      _dummy.lookAt(this.position.clone().add(this.bulletVel));
+      this.quaternion.copy(_dummy.quaternion);
+      this.visible = true;
+      this.engineGlow = 1.0;
+
+      // Switch to Bézier once we've cleared the ship (~20 units from tube exit)
+      if (this.flyOutBoostTimer >= BULLET_PHASE_DURATION) {
+        this.bulletPhase = false;
+        this.buildOutCurve();
+      }
+      return;
+    }
+
     if (!this.outCurve) return;
     this.flightT = Math.min(1, this.flightT + this.flightDtPerS * delta);
     this.followCurve(this.outCurve, this.flightT);
-
-    this.afterburnerOpacity = Math.max(0, this.afterburnerOpacity - delta * 1.8);
-    this.afterburnerScaleZ  = Math.max(0.01, this.afterburnerScaleZ - delta * 10);
-    this.engineGlow         = 0.6;
+    this.engineGlow = 0.6;
 
     if (this.flightT >= 1) { this.flightT = 0; this.state = 'MINING'; }
   }
@@ -326,15 +283,29 @@ export class Drone extends Entity {
 
   private beginFlyOut(): void {
     if (!this.target) { this.state = 'DOCKED'; return; }
+
+    // Fire straight toward the bow (-Z) at full speed — minigun fires forward.
+    this.bulletVel.set(0, 0, -1).multiplyScalar(BULLET_SPEED);
+    this.bulletPhase      = true;
+    this.flyOutBoostTimer = 0;
+    this.outCurve         = null;
+    this.flightT          = 0;
+    this.state            = 'FLYING_OUT';
+  }
+
+  /** Build the Bézier curve from current position to target — called after ballistic phase. */
+  private buildOutCurve(): void {
+    if (!this.target) { this.state = 'DOCKED'; return; }
     const p0 = this.position.clone();
     const p3 = this.target.mesh.position.clone();
     const d  = p0.distanceTo(p3);
-    const p1 = p0.clone().add(new THREE.Vector3(0, d * 0.28, -d * 0.35));
-    const p2 = p3.clone().add(new THREE.Vector3(0, d * 0.15,  d * 0.05));
+    // Entry tangent matches current velocity direction
+    const entryDir = this.bulletVel.clone().normalize();
+    const p1 = p0.clone().addScaledVector(entryDir, d * 0.3);
+    const p2 = p3.clone().add(new THREE.Vector3(0, d * 0.1, 0));
     this.outCurve     = new THREE.CubicBezierCurve3(p0, p1, p2, p3);
     this.flightT      = 0;
     this.flightDtPerS = curveSpeed(this.outCurve, this.stats.speed);
-    this.state        = 'FLYING_OUT';
   }
 
   private beginReturn(): void {

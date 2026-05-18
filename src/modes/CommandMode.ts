@@ -12,6 +12,7 @@ import { CARRIER }      from '@/constants';
 import { globalEvents } from '@/core/EventSystem';
 import type { Game }    from '@/core/Game';
 import type { Drone }   from '@/entities/Drone';
+import { shotIntervalForBarrels } from '@/systems/DroneFleetManager';
 
 const ORBIT_SPEED = 1.2;
 const MOUSE_SENS  = 0.004;
@@ -45,12 +46,32 @@ export class CommandMode {
   private prevLaunchKey = false;
   private launchHoldTimer = 0;
   private hudThrottleTimer = 0;
+  private compactFleet = false;
 
   // Scene visuals
   private targetRing!:     THREE.Mesh;
   private ghostRoute!:     THREE.Line;
   private cmdHUDEl!:       HTMLElement;
+  private fleetPanelEl!:   HTMLElement;
   private lastGhostTarget: Asteroid | null = null;
+
+  // Refinery buildings on the carrier deck
+  private refineryBuildings: Array<{
+    group:      THREE.Group;
+    glow:       THREE.PointLight;
+    windowMat:  THREE.MeshBasicMaterial;
+    smokeParts: THREE.Points;
+    smokeVels:  Float32Array;
+    active:     boolean;
+    progress:   number;   // 0‥1 while processing
+  }> = [];
+  // Max refinery slots along the deck
+  private static readonly MAX_REFINERIES = 6;
+  // Slot positions (port side of deck, evenly spaced Z)
+  private static readonly REFINERY_SLOTS: Array<{ x: number; z: number }> = Array.from(
+    { length: CommandMode.MAX_REFINERIES },
+    (_, i) => ({ x: -9, z: -35 + i * 14 }),
+  );
 
   public readonly asteroids: Asteroid[] = [];
 
@@ -59,6 +80,7 @@ export class CommandMode {
   private goopEvents: { t: number; v: number }[] = [];
   private statsTimer  = 0;
   private statCtx:    CanvasRenderingContext2D | null = null;
+  private minimapCtx: CanvasRenderingContext2D | null = null;
 
   constructor(game: Game) {
     this.game = game;
@@ -109,13 +131,16 @@ export class CommandMode {
     canvas.addEventListener('click', (e) => {
       if (e.button !== 0) return;
       if (this.game.scene.key !== 'command') return;
-      if (this.game.upgradePanel?.visible) return;
       this.selectAsteroidAtMouse();
     });
 
-    // Scroll to zoom
+    // Scroll to zoom — disabled when cursor is over the fleet manager or upgrade panel
     window.addEventListener('wheel', (e) => {
       if (this.game.scene.key !== 'command') return;
+      const fp = document.getElementById('cmd-fleet-section');
+      if (fp && fp.matches(':hover')) return;
+      const up = document.getElementById('up-panel');
+      if (up && up.matches(':hover')) return;
       this.orbitRadius = Math.max(MIN_ZOOM,
         Math.min(MAX_ZOOM, this.orbitRadius + e.deltaY * 0.2));
       this.syncCamera();
@@ -131,6 +156,23 @@ export class CommandMode {
 
     // Respawn asteroid when one is fully mined
     globalEvents.on('asteroid:depleted', () => this.spawnSingleAsteroid());
+
+    // Refinery animation triggers
+    globalEvents.on('refinery:active', ({ index }) => {
+      const b = this.refineryBuildings[index];
+      if (b) { b.active = true; b.progress = 0; }
+    });
+    globalEvents.on('refinery:idle', ({ index, goopGained }) => {
+      const b = this.refineryBuildings[index];
+      if (b) {
+        b.active = false;
+        this.spawnRefineryPopup(index, goopGained);
+      }
+    });
+    globalEvents.on('refinery:upgraded', ({ index, level }) => {
+      const b = this.refineryBuildings[index];
+      if (b) this.spawnRefineryUpgradePopup(index, level);
+    });
   }
 
   // ── Scene ─────────────────────────────────────────────────────────────
@@ -185,30 +227,40 @@ export class CommandMode {
     deck.castShadow = true;
     add(deck);
 
-    // ── Deck runway markings ──────────────────────────────────────────────
-    // Centre stripe
-    for (let z = -42; z <= 42; z += 10) {
-      const dash = new THREE.Mesh(
-        new THREE.BoxGeometry(0.4, 0.05, 5),
-        new THREE.MeshBasicMaterial({ color: 0xfffacc }),
-      );
-      dash.position.set(0, DECK_Y + DECK_H / 2 + 0.01, z);
-      add(dash);
-    }
-    // Edge lights along both long sides
-    for (let z = -44; z <= 44; z += 7) {
-      for (const sx of [-DECK_W / 2 + 1, DECK_W / 2 - 1]) {
+    // ── Refinery pad foundations (port side of deck) ─────────────────────
+    // These empty pads show where refineries will be built.
+    // The actual refinery structures are added via addRefineryBuilding().
+    const padMat = new THREE.MeshStandardMaterial({
+      color: 0x0e1c2c, roughness: 0.9, metalness: 0.6,
+      emissive: 0x001122, emissiveIntensity: 0.15,
+    });
+    for (const slot of CommandMode.REFINERY_SLOTS) {
+      const pad = new THREE.Mesh(new THREE.BoxGeometry(5, 0.12, 5.5), padMat.clone());
+      pad.position.set(slot.x, DECK_Y + DECK_H / 2 + 0.06, slot.z);
+      add(pad);
+      // Corner indicator dots
+      for (const cx of [-2, 2]) for (const cz of [-2, 2]) {
         const dot = new THREE.Mesh(
-          new THREE.BoxGeometry(0.3, 0.05, 0.3),
-          new THREE.MeshBasicMaterial({ color: 0xffffff }),
+          new THREE.BoxGeometry(0.25, 0.08, 0.25),
+          new THREE.MeshBasicMaterial({ color: 0x224466 }),
         );
-        dot.position.set(sx, DECK_Y + DECK_H / 2 + 0.01, z);
+        dot.position.set(slot.x + cx, DECK_Y + DECK_H / 2 + 0.14, slot.z + cz);
         add(dot);
-        if (z % 14 === 0) {
-          const pl = new THREE.PointLight(0xaaddff, 1.2, 18);
-          pl.position.set(sx, DECK_Y + 2, z);
-          add(pl);
-        }
+      }
+    }
+    // Edge safety lights along starboard side only (port now has refineries)
+    for (let z = -44; z <= 44; z += 7) {
+      const sx = DECK_W / 2 - 1;
+      const dot = new THREE.Mesh(
+        new THREE.BoxGeometry(0.3, 0.05, 0.3),
+        new THREE.MeshBasicMaterial({ color: 0xffffff }),
+      );
+      dot.position.set(sx, DECK_Y + DECK_H / 2 + 0.01, z);
+      add(dot);
+      if (z % 14 === 0) {
+        const pl = new THREE.PointLight(0xaaddff, 1.0, 16);
+        pl.position.set(sx, DECK_Y + 2, z);
+        add(pl);
       }
     }
 
@@ -290,6 +342,261 @@ export class CommandMode {
     const ambientLight = new THREE.PointLight(0x334455, 3, 200);
     ambientLight.position.set(0, 20, 0);
     add(ambientLight);
+  }
+
+  /**
+   * Spawn a refinery building on the next available pad slot.
+   * Called by UpgradeSystem when 'refinery_efficiency' is purchased.
+   */
+  /**
+   * Spawn a refinery building on the next available pad slot.
+   * Called by Game.ts on init (first building) and by UpgradeSystem on purchase.
+   */
+  addRefineryBuilding(): void {
+    const slotIndex = this.refineryBuildings.length;
+    if (slotIndex >= CommandMode.MAX_REFINERIES) return;
+
+    const slot   = CommandMode.REFINERY_SLOTS[slotIndex]!;
+    const DECK_Y = 5;
+    const DECK_H = 1.4;
+    const baseY  = DECK_Y + DECK_H / 2;
+    const group  = new THREE.Group();
+
+    const stdMat = (color: number, rough = 0.55, metal = 0.85) =>
+      new THREE.MeshStandardMaterial({ color, roughness: rough, metalness: metal });
+
+    // Main processing vessel (squat cylinder)
+    const vessel = new THREE.Mesh(
+      new THREE.CylinderGeometry(1.6, 1.8, 2.2, 10),
+      stdMat(0x2a3f55, 0.5, 0.9),
+    );
+    vessel.position.set(0, 1.1, 0);
+    vessel.castShadow = true;
+    group.add(vessel);
+
+    // Dome cap
+    const dome = new THREE.Mesh(
+      new THREE.SphereGeometry(1.62, 10, 6, 0, Math.PI * 2, 0, Math.PI / 2),
+      stdMat(0x1e3048, 0.4, 0.95),
+    );
+    dome.position.set(0, 2.2, 0);
+    group.add(dome);
+
+    // Exhaust stack
+    const stack = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.22, 0.28, 1.8, 6),
+      stdMat(0x111e2e, 0.35, 1.0),
+    );
+    stack.position.set(0.9, 3.1, 0.4);
+    group.add(stack);
+
+    // Goop pipe running to the side
+    const pipeGeo = new THREE.CylinderGeometry(0.18, 0.18, 2.8, 6);
+    pipeGeo.rotateZ(Math.PI / 2);
+    const pipe = new THREE.Mesh(pipeGeo, stdMat(0x334455, 0.4, 1.0));
+    pipe.position.set(1.0, 0.5, -0.6);
+    group.add(pipe);
+
+    // Emissive window band (colour driven by active state)
+    const windowMat = new THREE.MeshBasicMaterial({
+      color: 0x112233, side: THREE.DoubleSide, transparent: true, opacity: 0.4,
+    });
+    const windowBand = new THREE.Mesh(
+      new THREE.CylinderGeometry(1.62, 1.62, 0.3, 10, 1, true),
+      windowMat,
+    );
+    windowBand.position.set(0, 1.6, 0);
+    group.add(windowBand);
+
+    // Glow light — off by default, lit when active
+    const glow = new THREE.PointLight(0xffaa33, 0, 22);
+    glow.position.set(0, 2.6, 0);
+    group.add(glow);
+
+    // ── Smoke particles emitted from stack tip ──────────────────────────
+    const SMOKE_COUNT = 24;
+    const smokePos  = new Float32Array(SMOKE_COUNT * 3);
+    const smokeVels = new Float32Array(SMOKE_COUNT * 3);  // per-particle velocity
+    // Start all particles at the stack tip, velocities randomised upward
+    const stackTipY = 4.1;  // approximate world-local Y of stack tip
+    for (let i = 0; i < SMOKE_COUNT; i++) {
+      smokePos[i * 3 + 0] = 0.9;
+      smokePos[i * 3 + 1] = stackTipY + Math.random() * 2;  // stagger initial heights
+      smokePos[i * 3 + 2] = 0.4;
+      smokeVels[i * 3 + 0] = (Math.random() - 0.5) * 0.3;
+      smokeVels[i * 3 + 1] = 0.8 + Math.random() * 0.6;
+      smokeVels[i * 3 + 2] = (Math.random() - 0.5) * 0.3;
+    }
+    const smokeGeo = new THREE.BufferGeometry();
+    smokeGeo.setAttribute('position', new THREE.BufferAttribute(smokePos, 3));
+    const smokeMat = new THREE.PointsMaterial({
+      color: 0x556677, size: 0.55, sizeAttenuation: true,
+      transparent: true, opacity: 0,   // hidden when idle
+      depthWrite: false,
+    });
+    const smokeParts = new THREE.Points(smokeGeo, smokeMat);
+    group.add(smokeParts);
+
+    group.position.set(slot.x, baseY, slot.z);
+    this.game.scene.add('command', group);
+
+    this.refineryBuildings.push({
+      group, glow, windowMat, smokeParts, smokeVels, active: false, progress: 0,
+    });
+  }
+
+  /** Project a refinery building to screen space and show a floating "+N goop" label. */
+  private spawnRefineryPopup(index: number, goopGained: number): void {
+    const b = this.refineryBuildings[index];
+    if (!b) return;
+
+    // World position: top of the dome (~3.8 units above group base)
+    const worldPos = new THREE.Vector3();
+    b.group.getWorldPosition(worldPos);
+    worldPos.y += 3.8;
+
+    // Only show when visible from camera side (dot product check)
+    const toCamera = this.camera.position.clone().sub(worldPos);
+    if (toCamera.length() > 600) return;
+
+    // Project to NDC then to CSS pixels
+    const ndc = worldPos.clone().project(this.camera);
+    if (ndc.z > 1) return;   // behind camera
+    const x = ( ndc.x * 0.5 + 0.5) * window.innerWidth;
+    const y = (-ndc.y * 0.5 + 0.5) * window.innerHeight;
+
+    // Inject keyframe CSS once
+    if (!document.getElementById('refinery-popup-style')) {
+      const s = document.createElement('style');
+      s.id = 'refinery-popup-style';
+      s.textContent = `
+        .refinery-popup {
+          position: fixed;
+          font-family: 'Courier New', monospace;
+          font-size: 12px;
+          font-weight: bold;
+          letter-spacing: 0.12em;
+          color: #ffcc44;
+          text-shadow: 0 0 8px #ff880088;
+          pointer-events: none;
+          white-space: nowrap;
+          z-index: 5000;
+          transform: translateX(-50%);
+          animation: refineryPopup 1.4s ease-out forwards;
+        }
+        @keyframes refineryPopup {
+          0%   { opacity: 0;   translate: 0 0px;  }
+          15%  { opacity: 1;   }
+          80%  { opacity: 0.9; translate: 0 -28px; }
+          100% { opacity: 0;   translate: 0 -40px; }
+        }
+      `;
+      document.head.appendChild(s);
+    }
+
+    const el = document.createElement('div');
+    el.className = 'refinery-popup';
+    el.textContent = `+${goopGained} GOOP`;
+    el.style.left = `${x}px`;
+    el.style.top  = `${y}px`;
+    document.body.appendChild(el);
+    el.addEventListener('animationend', () => el.remove(), { once: true });
+  }
+
+  private spawnRefineryUpgradePopup(index: number, level: number): void {
+    const b = this.refineryBuildings[index];
+    if (!b) return;
+    const worldPos = new THREE.Vector3();
+    b.group.getWorldPosition(worldPos);
+    worldPos.y += 4.5;
+    const ndc = worldPos.clone().project(this.camera);
+    if (ndc.z > 1) return;
+    const x = ( ndc.x * 0.5 + 0.5) * window.innerWidth;
+    const y = (-ndc.y * 0.5 + 0.5) * window.innerHeight;
+
+    const el = document.createElement('div');
+    el.className = 'refinery-popup';
+    el.style.color = '#00ddff';
+    el.style.textShadow = '0 0 8px #00ddff88';
+    el.textContent = `REFINERY LVL ${level}`;
+    el.style.left = `${x}px`;
+    el.style.top  = `${y}px`;
+    document.body.appendChild(el);
+    el.addEventListener('animationend', () => el.remove(), { once: true });
+  }
+
+  /**
+   * Visually upgrade a refinery building at the given index.
+   * Adds an extra glowing ring around the vessel to indicate the new level.
+   * Called by UpgradeSystem when refinery_efficiency is purchased at build cap.
+   */
+  upgradeRefineryBuilding(index: number): void {
+    const b = this.refineryBuildings[index];
+    if (!b) return;
+
+    // Count existing upgrade rings to offset the next one slightly higher
+    const upgradeRings = b.group.children.filter(c => c.userData['upgradeRing']).length;
+    const ringY = 1.0 + upgradeRings * 0.55;
+
+    const ring = new THREE.Mesh(
+      new THREE.TorusGeometry(1.95 + upgradeRings * 0.18, 0.08, 6, 20),
+      new THREE.MeshBasicMaterial({ color: 0x00ddff, transparent: true, opacity: 0.75 }),
+    );
+    ring.rotation.x = Math.PI / 2;
+    ring.position.set(0, ringY, 0);
+    ring.userData['upgradeRing'] = true;
+    b.group.add(ring);
+
+    // Brief flash on the glow to acknowledge the upgrade
+    b.glow.intensity = 10;
+  }
+
+  /** Animate all refinery buildings each frame. Called from update(). */
+  private updateRefineries(delta: number): void {
+    const SMOKE_COUNT  = 24;
+    const STACK_TIP_Y  = 4.1;
+    const SMOKE_RISE   = 3.5;   // height above stack before particle resets
+
+    for (const b of this.refineryBuildings) {
+      if (b.active) {
+        b.progress = Math.min(1, b.progress + delta);
+
+        // Glow pulses between 2 and 6 intensity using a sine wave
+        const pulse = 0.5 + 0.5 * Math.sin(b.progress * Math.PI * 4);
+        b.glow.intensity = 2 + pulse * 4;
+
+        // Window band shifts orange → bright yellow at the halfway mark
+        const t = b.progress;
+        const r = Math.round(0xff);
+        const g = Math.round(0x66 + t * (0xff - 0x66));
+        b.windowMat.color.setRGB(r / 255, g / 255, 0);
+        b.windowMat.opacity = 0.55 + pulse * 0.3;
+
+        // Smoke rises and drifts
+        const pos = b.smokeParts.geometry.attributes['position'] as THREE.BufferAttribute;
+        (b.smokeParts.material as THREE.PointsMaterial).opacity = 0.35 + pulse * 0.25;
+        for (let i = 0; i < SMOKE_COUNT; i++) {
+          let py = pos.getY(i);
+          py += b.smokeVels[i * 3 + 1]! * delta;
+          let px = pos.getX(i) + b.smokeVels[i * 3 + 0]! * delta;
+          let pz = pos.getZ(i) + b.smokeVels[i * 3 + 2]! * delta;
+          // Reset particle back to stack tip when it escapes
+          if (py > STACK_TIP_Y + SMOKE_RISE) {
+            px = 0.9; py = STACK_TIP_Y; pz = 0.4;
+          }
+          pos.setXYZ(i, px, py, pz);
+        }
+        pos.needsUpdate = true;
+
+      } else {
+        // Idle — fade out glow and smoke
+        b.glow.intensity    = Math.max(0, b.glow.intensity - delta * 6);
+        b.windowMat.opacity = Math.max(0.1, b.windowMat.opacity - delta * 2);
+        b.windowMat.color.lerp(new THREE.Color(0x112233), delta * 3);
+        const smokeMat = b.smokeParts.material as THREE.PointsMaterial;
+        smokeMat.opacity = Math.max(0, smokeMat.opacity - delta * 2);
+      }
+    }
   }
 
   /** @deprecated replaced by buildUragaCarrier */
@@ -445,28 +752,28 @@ export class CommandMode {
     el.innerHTML = `
       <div id="cmd-target-info">CLICK AN ASTEROID TO TARGET</div>
 
-      <div id="cmd-fleet-section">
-        <div id="cmd-fleet-label">DRONE FLEET <span id="cmd-fleet-count"></span></div>
-        <div id="cmd-fleet-summary"></div>
-        <div id="cmd-fleet"></div>
-      </div>
-
-      <div id="cmd-resources">
-        <div class="cmd-res-title">RESOURCES</div>
-        <canvas id="cmd-stat-chart" width="224" height="52"></canvas>
-        <div class="cmd-res-rows">
-          <div class="cmd-res-row">
-            <span class="cmd-res-dot ore">◆</span>
-            <span class="cmd-res-name">ORE</span>
-            <span class="cmd-res-val" id="cmd-res-val-ore">0</span>
-            <span class="cmd-res-rate" id="cmd-res-rate-ore"></span>
+      <div id="cmd-top-right">
+        <div id="cmd-resources">
+          <div class="cmd-res-title">RESOURCES</div>
+          <canvas id="cmd-stat-chart" width="224" height="52"></canvas>
+          <div class="cmd-res-rows">
+            <div class="cmd-res-row">
+              <span class="cmd-res-dot ore">◆</span>
+              <span class="cmd-res-name">ORE</span>
+              <span class="cmd-res-val" id="cmd-res-val-ore">0</span>
+              <span class="cmd-res-rate" id="cmd-res-rate-ore"></span>
+            </div>
+            <div class="cmd-res-row">
+              <span class="cmd-res-dot goop">◆</span>
+              <span class="cmd-res-name">GOOP</span>
+              <span class="cmd-res-val" id="cmd-res-val-goop">0</span>
+              <span class="cmd-res-rate" id="cmd-res-rate-goop"></span>
+            </div>
           </div>
-          <div class="cmd-res-row">
-            <span class="cmd-res-dot goop">◆</span>
-            <span class="cmd-res-name">GOOP</span>
-            <span class="cmd-res-val" id="cmd-res-val-goop">0</span>
-            <span class="cmd-res-rate" id="cmd-res-rate-goop"></span>
-          </div>
+        </div>
+        <div id="cmd-minimap">
+          <div id="cmd-minimap-title">TACTICAL — TOP VIEW</div>
+          <canvas id="cmd-minimap-canvas" width="220" height="220"></canvas>
         </div>
       </div>
 
@@ -483,9 +790,85 @@ export class CommandMode {
     document.getElementById('ui-root')!.appendChild(el);
     this.cmdHUDEl = el;
 
+    // Fleet panel — lives directly on document.body so its fixed height is never
+    // constrained by pointer-events:none or flex parents.
+    document.getElementById('cmd-fleet-section')?.remove();
+    const fp = document.createElement('div');
+    fp.id = 'cmd-fleet-section';
+    // All layout is inline — no stylesheet dependency for the scroll constraint.
+    fp.style.cssText = "position:fixed;top:14px;left:14px;width:480px;display:none;flex-direction:column;background:rgba(0,6,14,0.96);border:1px solid #0d4040;border-radius:6px;box-sizing:border-box;pointer-events:all;font-family:'Courier New',monospace;color:#7efff5;font-size:13px;z-index:200;overflow:hidden";
+
+    // Header — fixed height, never shrinks
+    const header = document.createElement('div');
+    header.id = 'cmd-fleet-header';
+    header.style.cssText = 'flex-shrink:0;padding:10px 12px 8px;border-bottom:1px solid #0a2e2e;display:flex;align-items:center;justify-content:space-between';
+    header.innerHTML = `
+      <div id="cmd-fleet-title" style="display:flex;align-items:center;gap:8px;font-size:11px;letter-spacing:0.25em;color:#3a8080">
+        <span id="cmd-fleet-icon" style="color:#00ffcc;font-size:1.1em">◈</span>
+        DRONE FLEET
+        <span id="cmd-fleet-count" style="color:#1a5050;font-size:0.85em;background:rgba(0,255,204,0.05);border:1px solid #0a3535;border-radius:3px;padding:1px 6px"></span>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px">
+        <div id="cmd-fleet-ops" style="font-size:10px;color:#1a5a5a;text-align:right;line-height:1.5"></div>
+        <button id="cmd-fleet-compact-btn" title="Hide drone list" style="background:rgba(0,255,204,0.06);border:1px solid #0d3535;color:#1a5a5a;border-radius:3px;padding:2px 6px;font-family:'Courier New',monospace;font-size:12px;cursor:pointer;pointer-events:all;line-height:1">▲</button>
+      </div>`;
+
+    // Activity bar — fixed 4px strip
+    const barRow = document.createElement('div');
+    barRow.id = 'cmd-fleet-bar-row';
+    barRow.style.cssText = 'flex-shrink:0;display:flex;height:4px;gap:1px;background:#030d12';
+    barRow.innerHTML = `
+      <div class="fbar-seg" id="fbar-standby"   title="STANDBY"   style="height:100%;flex:0;background:#1a4040"></div>
+      <div class="fbar-seg" id="fbar-launching"  title="LAUNCHING" style="height:100%;flex:0;background:#ff8800"></div>
+      <div class="fbar-seg" id="fbar-outbound"   title="OUTBOUND"  style="height:100%;flex:0;background:#00cc88"></div>
+      <div class="fbar-seg" id="fbar-mining"     title="MINING"    style="height:100%;flex:0;background:#ffaa00"></div>
+      <div class="fbar-seg" id="fbar-returning"  title="RETURNING" style="height:100%;flex:0;background:#0088cc"></div>`;
+
+    // Summary pills — fixed height
+    const summary = document.createElement('div');
+    summary.id = 'cmd-fleet-summary';
+    summary.style.cssText = 'flex-shrink:0;display:flex;flex-wrap:wrap;gap:4px;padding:6px 10px;border-bottom:1px solid #071c1c;min-height:30px;align-items:center';
+    summary.innerHTML = `
+      <span class="fleet-pill p-standby"  id="fp-standby" ><span class="pill-ct" id="fp-ct-standby">0</span> STANDBY</span>
+      <span class="fleet-pill p-launch"   id="fp-launch"  ><span class="pill-ct" id="fp-ct-launch" >0</span> LAUNCH</span>
+      <span class="fleet-pill p-active"   id="fp-active"  ><span class="pill-ct" id="fp-ct-active" >0</span> OUTBOUND</span>
+      <span class="fleet-pill p-mining"   id="fp-mining"  ><span class="pill-ct" id="fp-ct-mining" >0</span> MINING</span>
+      <span class="fleet-pill p-return"   id="fp-return"  ><span class="pill-ct" id="fp-ct-return" >0</span> RETURN</span>`;
+
+    // Fleet grid — takes ALL remaining space, scrolls vertically
+    const grid = document.createElement('div');
+    grid.id = 'cmd-fleet';
+    grid.dataset['tier'] = 'small';
+    grid.style.cssText = 'overflow-y:auto;overflow-x:hidden;display:grid;padding:8px 10px 10px;align-content:start;box-sizing:border-box';
+
+    fp.appendChild(header);
+    fp.appendChild(barRow);
+    fp.appendChild(summary);
+    fp.appendChild(grid);
+    document.body.appendChild(fp);
+    this.fleetPanelEl = fp;
+
+    // Fleet collapse toggle — hides only the drone grid; bar + pills always visible
+    const compactBtn = fp.querySelector<HTMLButtonElement>('#cmd-fleet-compact-btn');
+    if (compactBtn) {
+      compactBtn.addEventListener('click', () => {
+        this.compactFleet = !this.compactFleet;
+        const g = document.getElementById('cmd-fleet');
+        if (g) g.style.display = this.compactFleet ? 'none' : 'grid';
+        if (this.compactFleet) fp.style.height = 'auto';
+        compactBtn.textContent = this.compactFleet ? '▼' : '▲';
+        compactBtn.title = this.compactFleet ? 'Show drone list' : 'Hide drone list';
+        compactBtn.style.color = this.compactFleet ? '#00ffcc' : '#1a5a5a';
+      });
+    }
+
     // Grab sparkline canvas context
     const chart = el.querySelector<HTMLCanvasElement>('#cmd-stat-chart');
     if (chart) this.statCtx = chart.getContext('2d');
+
+    // Grab minimap canvas context
+    const minimap = el.querySelector<HTMLCanvasElement>('#cmd-minimap-canvas');
+    if (minimap) this.minimapCtx = minimap.getContext('2d');
 
     const style = document.createElement('style');
     style.textContent = `
@@ -494,7 +877,7 @@ export class CommandMode {
 
       /* ── Target info ── */
       #cmd-target-info {
-        position:absolute; bottom:clamp(150px,18vh,260px); left:50%;
+        position:absolute; bottom:24px; left:50%;
         transform:translateX(-50%);
         font-size:clamp(11px,0.85vw,16px); letter-spacing:0.13em; color:#00ffcc;
         text-shadow:0 0 10px #00ffcc66; text-align:center;
@@ -504,112 +887,268 @@ export class CommandMode {
       }
       #cmd-target-info .hint { color:#2a8070; }
 
-      /* ── Fleet section — TOP LEFT ── */
-      #cmd-fleet-section {
-        position:absolute;
-        top:clamp(12px,1.5vh,28px); left:clamp(12px,1.2vw,28px);
-        pointer-events:all;
-        width:clamp(260px,22vw,480px);
-        max-height:clamp(220px,58vh,680px);
-        display:flex; flex-direction:column; gap:clamp(4px,0.4vh,8px);
-        background:rgba(0,8,18,0.90);
-        border:1px solid #0a3535; border-radius:6px;
-        padding:clamp(8px,0.7vh,14px) clamp(8px,0.7vw,14px);
-      }
-      #cmd-fleet-label {
-        font-size:clamp(9px,0.7vw,15px); letter-spacing:0.22em; color:#2a6a6a;
+      /* ── Fleet section — rendered as direct body child, styled inline ── */
+
+      /* Header */
+      #cmd-fleet-header {
+        padding:clamp(8px,0.7vh,14px) clamp(10px,0.9vw,18px) clamp(6px,0.5vh,10px);
+        border-bottom:1px solid #0a2e2e;
+        display:flex; align-items:center; justify-content:space-between;
         flex-shrink:0;
       }
-      #cmd-fleet-count { color:#1a4040; letter-spacing:0; font-size:0.9em; }
+      #cmd-fleet-title {
+        font-size:clamp(10px,0.75vw,14px); letter-spacing:0.25em; color:#3a8080;
+        display:flex; align-items:center; gap:8px;
+      }
+      #cmd-fleet-icon {
+        color:#00ffcc; font-size:1.1em;
+        animation: iconSpin 6s linear infinite;
+      }
+      @keyframes iconSpin { 0%{opacity:1} 48%{opacity:1} 50%{opacity:0.3} 52%{opacity:1} 100%{opacity:1} }
+      #cmd-fleet-count {
+        color:#1a5050; letter-spacing:0.05em; font-size:0.85em;
+        background:rgba(0,255,204,0.05); border:1px solid #0a3535;
+        border-radius:3px; padding:1px 6px;
+      }
+      #cmd-fleet-ops {
+        font-size:clamp(9px,0.65vw,12px); letter-spacing:0.08em;
+        color:#1a5a5a; text-align:right; line-height:1.5;
+      }
+      #cmd-fleet-compact-btn {
+        background:rgba(0,255,204,0.06); border:1px solid #0d3535;
+        color:#1a5a5a; border-radius:3px; padding:2px 6px;
+        font-family:'Courier New',monospace; font-size:12px;
+        cursor:pointer; pointer-events:all; line-height:1;
+        transition:color 0.15s, border-color 0.15s, background 0.15s;
+      }
+      #cmd-fleet-compact-btn:hover { color:#00ffcc; border-color:#1a5050; background:rgba(0,255,204,0.12); }
+      #cmd-fleet-compact-btn.active { color:#00ffcc; border-color:#00ffcc44; background:rgba(0,255,204,0.1); }
 
-      /* State summary pills */
+      /* Activity bar */
+      #cmd-fleet-bar-row {
+        display:flex; height:4px; flex-shrink:0;
+        gap:1px; background:#030d12;
+      }
+      .fbar-seg { height:100%; transition:flex 0.4s ease; flex:0; }
+      #fbar-standby  { background:#1a4040; }
+      #fbar-launching { background:#ff8800; box-shadow:0 0 6px #ff8800aa; }
+      #fbar-outbound { background:#00cc88; }
+      #fbar-mining   { background:#ffaa00; box-shadow:0 0 4px #ffaa0066; }
+      #fbar-returning { background:#0088cc; }
+
+      /* Summary row */
       #cmd-fleet-summary {
-        display:flex; flex-wrap:wrap; gap:clamp(3px,0.3vw,6px);
-        padding-bottom:clamp(4px,0.4vh,8px);
-        border-bottom:1px solid #0a2828;
-        flex-shrink:0; min-height:0;
+        display:flex; flex-wrap:wrap; gap:4px;
+        padding:6px 10px;
+        border-bottom:1px solid #071c1c;
+        flex-shrink:0; min-height:30px; align-items:center;
       }
       .fleet-pill {
-        background:rgba(0,12,22,0.8); border:1px solid #0a3535; border-radius:3px;
-        padding:clamp(1px,0.15vh,3px) clamp(5px,0.4vw,9px);
-        font-size:clamp(8px,0.65vw,13px); color:#5aafaf; white-space:nowrap;
+        border-radius:3px; padding:2px 8px;
+        font-size:9px; letter-spacing:0.12em; white-space:nowrap;
+        display:flex; align-items:center; gap:4px;
+        transition:opacity 0.2s;
       }
-      .fleet-pill.p-active  { border-color:#003828; color:#00ffcc; }
-      .fleet-pill.p-mining  { border-color:#3a2000; color:#ffaa00; }
-      .fleet-pill.p-standby { border-color:#0a2828; color:#2a7070; }
+      .fleet-pill.hidden { opacity:0.18; }
+      .fleet-pill .pill-ct {
+        font-size:1.15em; font-weight:bold; letter-spacing:0;
+      }
+      .fleet-pill.p-standby  { background:rgba(0,30,30,0.7);  border:1px solid #0d3535; color:#2a6060; }
+      .fleet-pill.p-launch   { background:rgba(30,12,0,0.8);  border:1px solid #603000; color:#ff8800;
+                                 animation:pillFlash 0.7s ease-in-out infinite alternate; }
+      .fleet-pill.p-active   { background:rgba(0,28,18,0.8);  border:1px solid #004428; color:#00dd99; }
+      .fleet-pill.p-mining   { background:rgba(28,14,0,0.8);  border:1px solid #4a2800; color:#ffaa22; }
+      .fleet-pill.p-return   { background:rgba(0,14,30,0.8);  border:1px solid #003060; color:#0099dd; }
+      @keyframes pillFlash { from{box-shadow:none} to{box-shadow:0 0 8px #ff660055} }
 
       /* Scrollable fleet grid */
       #cmd-fleet {
         display:grid;
-        grid-template-columns:repeat(auto-fill, minmax(clamp(68px,5.2vw,105px), 1fr));
-        gap:clamp(2px,0.25vw,5px);
-        overflow-y:auto; overflow-x:hidden;
-        flex:1 1 auto; min-height:0;
-        padding-right:3px;
+        gap:4px;
+        overflow-y:auto;
+        overflow-x:hidden;
+        flex:1 1 0;
+        min-height:0;
+        padding:8px 10px 10px;
+        align-content:start;
       }
-      #cmd-fleet::-webkit-scrollbar { width:3px; }
-      #cmd-fleet::-webkit-scrollbar-track { background:transparent; }
-      #cmd-fleet::-webkit-scrollbar-thumb { background:#0a3535; border-radius:2px; }
+      #cmd-fleet::-webkit-scrollbar { width:5px; }
+      #cmd-fleet::-webkit-scrollbar-track { background:rgba(0,4,10,0.7); }
+      #cmd-fleet::-webkit-scrollbar-thumb { background:#0d3a3a; border-radius:3px; }
+      #cmd-fleet::-webkit-scrollbar-thumb:hover { background:#1a5050; }
 
+      /* ── Tier layouts ── */
+      #cmd-fleet[data-tier="small"]  { grid-template-columns:repeat(2, 1fr); gap:6px; }
+      #cmd-fleet[data-tier="medium"] { grid-template-columns:repeat(4, 1fr); gap:4px; }
+      #cmd-fleet[data-tier="large"]  { grid-template-columns:repeat(6, 1fr); gap:3px; }
+
+      /* ── Drone badge base ── */
       .dbadge {
-        padding:clamp(3px,0.3vh,6px) clamp(4px,0.35vw,7px);
-        border:1px solid #0e2828; border-radius:4px;
-        background:rgba(0,8,18,0.88); color:#2a6060;
-        display:flex; flex-direction:column; gap:1px;
-        cursor:pointer; transition:border-color 0.15s, background 0.15s;
-        overflow:hidden;
+        padding:5px 7px;
+        border:1px solid #0c2424; border-radius:4px;
+        background:rgba(0,8,16,0.90);
+        display:flex; flex-direction:column; gap:2px;
+        cursor:pointer; min-width:0;
+        box-sizing:border-box; flex-shrink:0;
+        transition:border-color 0.12s, background 0.12s, box-shadow 0.12s;
+        overflow:hidden; position:relative;
       }
-      .dbadge:hover { border-color:#1a4a4a; background:rgba(0,16,28,0.92); }
-      .dbadge .d-name  { font-size:clamp(7px,0.52vw,10px); color:#2a6a6a; letter-spacing:0.1em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-      .dbadge .d-state { font-size:clamp(7px,0.55vw,11px); font-weight:bold; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-      .dbadge .d-cargo { font-size:clamp(6px,0.48vw,9px); letter-spacing:-0.02em; color:#1a4040; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-      .dbadge .d-cap   { font-size:clamp(6px,0.46vw,9px); color:#1a5252; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-      .dbadge.mining   { border-color:#3a2000; background:rgba(14,6,0,0.92); }
-      .dbadge.mining .d-state { color:#ffaa00; }
-      .dbadge.mining .d-name  { color:#6a4000; }
-      .dbadge.mining .d-cargo { color:#4a2a00; }
-      .dbadge.mining .d-cap   { color:#3a1a00; }
-      .dbadge.active   { border-color:#003828; background:rgba(0,12,10,0.92); }
-      .dbadge.active .d-state { color:#00ffcc; }
-      .dbadge.active .d-name  { color:#009977; }
-      .dbadge.active .d-cargo { color:#006644; }
-      .dbadge.active .d-cap   { color:#004433; }
-      .dbadge.launch   { border-color:#332200; background:rgba(16,8,0,0.92); animation:launchPulse 0.6s ease-in-out infinite alternate; }
-      .dbadge.launch .d-state { color:#ff8800; }
-      .dbadge.launch .d-name  { color:#664400; }
-      .dbadge.launch .d-cap   { color:#553300; }
-      @keyframes launchPulse { from { box-shadow:0 0 4px #ff440022; } to { box-shadow:0 0 10px #ff880055; } }
-      .fleet-pill.p-launch { border-color:#441100; color:#ff8800; }
-      .dbadge.followed { border-color:#888800; box-shadow:0 0 8px #88880033; }
-      .dbadge.followed .d-name  { color:#cccc00; }
-      .dbadge.followed .d-state { color:#ffff44; }
+      .dbadge:hover { border-color:#1a5050; background:rgba(0,14,24,0.96); box-shadow:0 0 10px #00ffcc11; }
 
-      /* ── Resources — bottom left ── */
-      #cmd-resources {
-        position:absolute; bottom:clamp(14px,1.8vh,28px); left:clamp(12px,1.2vw,28px);
-        background:rgba(0,8,18,0.88);
-        border:1px solid #0a3535; border-radius:6px;
-        padding:clamp(10px,0.9vh,18px) clamp(12px,1vw,20px);
-        min-width:clamp(200px,18vw,300px);
+      /* ── Tier: small — tall cards, all info ── */
+      #cmd-fleet[data-tier="small"] .dbadge { height:72px; padding:7px 9px; gap:3px; }
+      #cmd-fleet[data-tier="small"] .d-name  { font-size:10px; letter-spacing:0.14em; }
+      #cmd-fleet[data-tier="small"] .d-state { font-size:13px; }
+      #cmd-fleet[data-tier="small"] .d-cargo { font-size:9px; }
+      #cmd-fleet[data-tier="small"] .d-bar-track { height:4px; }
+
+      /* ── Tier: medium — current default ── */
+      #cmd-fleet[data-tier="medium"] .dbadge { height:52px; }
+
+      /* ── Tier: large — compact, callsign abbrev only ── */
+      #cmd-fleet[data-tier="large"] .dbadge  { height:36px; padding:3px 5px; gap:1px; }
+      #cmd-fleet[data-tier="large"] .d-name  { font-size:8px; letter-spacing:0.08em; }
+      #cmd-fleet[data-tier="large"] .d-state { font-size:9px; letter-spacing:0.04em; }
+      #cmd-fleet[data-tier="large"] .d-bar-track { height:2px; margin-top:0; }
+      #cmd-fleet[data-tier="large"] .d-cargo { display:none; }
+
+      /* compact variant — just state dot + callsign abbrev */
+
+      /* Callsign */
+      .d-name {
+        font-size:9px; letter-spacing:0.14em;
+        color:#2a6a6a; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+      }
+      /* State label */
+      .d-state {
+        font-size:11px; font-weight:bold;
+        letter-spacing:0.06em; white-space:nowrap;
+        overflow:hidden; text-overflow:ellipsis;
+      }
+      /* Cargo bar track */
+      .d-bar-track {
+        height:3px; background:rgba(255,255,255,0.06); border-radius:2px; overflow:hidden;
+        margin-top:1px;
+      }
+      .d-bar-fill {
+        height:100%; border-radius:2px;
+        transition:width 0.3s ease;
+        background:#00ffcc;
+      }
+      /* Ore count */
+      .d-cargo {
+        font-size:8px; color:#1a4a4a;
+        white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+        letter-spacing:0.02em;
+      }
+
+      /* ── State colour themes ── */
+      .dbadge.docked   { border-color:#0a1e1e; }
+      .dbadge.docked   .d-name  { color:#1e4a4a; }
+      .dbadge.docked   .d-state { color:#1e5050; }
+      .dbadge.docked   .d-bar-fill { background:#0d3535; }
+
+      .dbadge.launch {
+        border-color:#4a2800;
+        background:rgba(18,7,0,0.94);
+        animation:launchPulse 0.55s ease-in-out infinite alternate;
+      }
+      .dbadge.launch .d-name  { color:#7a4a00; }
+      .dbadge.launch .d-state { color:#ff8800; text-shadow:0 0 8px #ff880088; }
+      .dbadge.launch .d-bar-fill { background:#ff8800; }
+      .dbadge.launch .d-cargo { color:#5a3200; }
+      @keyframes launchPulse {
+        from { box-shadow:0 0 0px transparent; }
+        to   { box-shadow:0 0 14px #ff660044, inset 0 0 12px #ff440011; }
+      }
+
+      .dbadge.active {
+        border-color:#004a30;
+        background:rgba(0,14,10,0.94);
+      }
+      .dbadge.active .d-name  { color:#00aa77; }
+      .dbadge.active .d-state { color:#00ffcc; text-shadow:0 0 6px #00ffcc55; }
+      .dbadge.active .d-bar-fill { background:#00ffcc; }
+      .dbadge.active .d-cargo { color:#006644; }
+
+      .dbadge.mining {
+        border-color:#4a2a00;
+        background:rgba(16,7,0,0.94);
+        animation:minePulse 1.2s ease-in-out infinite alternate;
+      }
+      .dbadge.mining .d-name  { color:#7a5000; }
+      .dbadge.mining .d-state { color:#ffaa00; text-shadow:0 0 8px #ffaa0066; }
+      .dbadge.mining .d-bar-fill { background:linear-gradient(90deg,#ff8800,#ffdd00); }
+      .dbadge.mining .d-cargo { color:#5a3800; }
+      @keyframes minePulse {
+        from { box-shadow:none; }
+        to   { box-shadow:0 0 10px #ffaa0033, inset 0 0 8px #ff880011; }
+      }
+
+      .dbadge.returning {
+        border-color:#003a5a;
+        background:rgba(0,8,20,0.94);
+      }
+      .dbadge.returning .d-name  { color:#007aaa; }
+      .dbadge.returning .d-state { color:#00aadd; text-shadow:0 0 6px #00aadd44; }
+      .dbadge.returning .d-bar-fill { background:#00aadd; }
+      .dbadge.returning .d-cargo { color:#004a6a; }
+
+      .dbadge.followed {
+        border-color:#aaaa00 !important;
+        box-shadow:0 0 16px #aaaa0044 !important;
+      }
+      .dbadge.followed .d-name  { color:#cccc00 !important; }
+      .dbadge.followed .d-state { color:#ffff44 !important; text-shadow:0 0 8px #ffff4466 !important; }
+
+      /* ── Top-right column: resources + minimap ── */
+      #cmd-top-right {
+        position:absolute;
+        top:clamp(10px,1.2vh,20px); right:clamp(10px,1vw,20px);
+        display:flex; flex-direction:column; gap:8px;
         pointer-events:none;
+        width:clamp(220px,18vw,280px);
+      }
+
+      /* ── Resources ── */
+      #cmd-resources {
+        background:rgba(0,8,18,0.90);
+        border:1px solid #0a3535; border-radius:6px;
+        padding:10px 14px;
       }
       .cmd-res-title {
-        font-size:clamp(9px,0.7vw,14px); letter-spacing:0.22em; color:#2a6a6a;
-        margin-bottom:clamp(6px,0.6vh,10px); padding-bottom:clamp(4px,0.4vh,8px);
+        font-size:10px; letter-spacing:0.22em; color:#2a6a6a;
+        margin-bottom:8px; padding-bottom:6px;
         border-bottom:1px solid #0a2828;
       }
-      #cmd-stat-chart { display:block; margin-bottom:clamp(6px,0.6vh,10px); border-radius:3px; width:100%; height:auto; }
-      .cmd-res-rows { display:flex; flex-direction:column; gap:clamp(4px,0.4vh,8px); }
+      #cmd-stat-chart { display:block; margin-bottom:8px; border-radius:3px; width:100%; height:auto; }
+      .cmd-res-rows { display:flex; flex-direction:column; gap:6px; }
       .cmd-res-row {
-        display:grid; grid-template-columns:clamp(10px,0.8vw,14px) clamp(38px,3.5vw,60px) 1fr auto;
-        gap:clamp(4px,0.4vw,8px); align-items:center; font-size:clamp(11px,0.85vw,16px);
+        display:grid; grid-template-columns:12px 46px 1fr auto;
+        gap:6px; align-items:center; font-size:12px;
       }
-      .cmd-res-dot { font-size:clamp(6px,0.5vw,9px); line-height:1; }
+      .cmd-res-dot { font-size:7px; line-height:1; }
       .cmd-res-dot.ore  { color:#00ffcc; }
       .cmd-res-dot.goop { color:#ffaa44; }
-      .cmd-res-name { color:#5aafaf; font-size:clamp(9px,0.7vw,13px); letter-spacing:0.1em; }
+      .cmd-res-name { color:#5aafaf; font-size:10px; letter-spacing:0.1em; }
       .cmd-res-val  { color:#7efff5; font-weight:bold; text-align:right; }
-      .cmd-res-rate { color:#3a7a6a; font-size:clamp(8px,0.65vw,12px); text-align:right; white-space:nowrap; min-width:clamp(46px,4vw,72px); }
+      .cmd-res-rate { color:#3a7a6a; font-size:10px; text-align:right; white-space:nowrap; }
+
+      /* ── Minimap ── */
+      #cmd-minimap {
+        background:rgba(0,6,14,0.92);
+        border:1px solid #0a3535; border-radius:6px;
+        padding:8px 10px 10px;
+        display:flex; flex-direction:column; gap:6px;
+      }
+      #cmd-minimap-title {
+        font-size:9px; letter-spacing:0.2em; color:#1e5a5a;
+        text-align:center;
+      }
+      #cmd-minimap-canvas {
+        display:block; width:100%; height:auto;
+        border-radius:4px; border:1px solid #071a1a;
+      }
 
       /* ── Controls — bottom right ── */
       #cmd-controls {
@@ -631,11 +1170,13 @@ export class CommandMode {
 
   enter(): void {
     this.cmdHUDEl.style.display = 'block';
+    this.fleetPanelEl.style.display = 'flex';
     this.syncCamera();
   }
 
   exit(): void {
     this.cmdHUDEl.style.display = 'none';
+    this.fleetPanelEl.style.display = 'none';
     this.targetRing.visible = false;
     this.ghostRoute.visible = false;
   }
@@ -646,6 +1187,7 @@ export class CommandMode {
     this.updateOrbit(delta);
     this.updateGhostRoute();
     this.updateLaunch(delta);
+    this.updateRefineries(delta);
     // Throttle fleet HUD to ~15 fps — DOM manipulation is expensive, no need every frame
     this.hudThrottleTimer += delta;
     if (this.hudThrottleTimer >= 0.066) {
@@ -658,16 +1200,21 @@ export class CommandMode {
     // Smooth pivot interpolation
     // Priority: following drone > focused asteroid > carrier home
     if (this.followedDrone) {
-      // If drone is docked/queued, stop following
-      if (this.followedDrone.state === 'DOCKED') {
+      // Track if the drone has ever left the carrier
+      if (this.followedDrone.state !== 'DOCKED') {
+        this.followedDroneWasAirborne = true;
+      }
+      // Auto-release only after it launched and then docked again
+      if (this.followedDroneWasAirborne && this.followedDrone.state === 'DOCKED') {
         this.stopFollowingDrone();
       } else {
-        this.targetPivot.copy(this.followedDrone.mesh.position);
+        this.targetPivot.copy(this.followedDrone.position);
       }
     } else if (this.focusMode === 'asteroid' && this.focusedAsteroid?.alive) {
       this.targetPivot.copy(this.focusedAsteroid.mesh.position);
     }
     this.pivot.lerp(this.targetPivot, Math.min(1, delta * 5));
+    this.syncCamera(); // always sync camera after pivot has moved
 
     // Ring follows selected asteroid
     if (this.targeted?.alive) {
@@ -684,9 +1231,7 @@ export class CommandMode {
     // Tab → toggle upgrade panel (skip if panel already handled it this frame)
     if (this.game.input.keys.tab) {
       this.game.input.keys.tab = false;
-      if (!this.game.upgradePanel.visible) {
-        this.game.upgradePanel.open();
-      }
+      this.game.upgradePanel.toggle();
       return;
     }
     // F → focus on selected asteroid
@@ -711,7 +1256,7 @@ export class CommandMode {
     const keys = this.game.input.keys;
     if (keys.left)  this.orbitAngle -= ORBIT_SPEED * delta;
     if (keys.right) this.orbitAngle += ORBIT_SPEED * delta;
-    this.syncCamera();
+    // syncCamera() is called at the end of update() after pivot is lerped
   }
 
   // Track which asteroid the camera is currently orbiting
@@ -719,9 +1264,13 @@ export class CommandMode {
   // Track which drone camera is following
   private followedDrone: Drone | null = null;
   private followedDroneIndex = -1;
+  private followedDroneWasAirborne = false; // auto-release only after it has launched
 
   // AI Core auto-launch
-  public aiCoreActive = false;
+  public aiCoreActive  = false;
+  // AI Auto-Targeting — spread drones evenly across the asteroid belt
+  public aiTargetActive = false;
+  private aiTargetTimer = 0;
 
   /** F key: focus on selected asteroid, or home if already focused on it. */
   focusOnTarget(): void {
@@ -739,6 +1288,7 @@ export class CommandMode {
     this.focusMode      = 'asteroid';
     this.focusedAsteroid = this.targeted;
     this.targetPivot.copy(this.targeted.mesh.position);
+    this.pivot.copy(this.targetPivot); // snap pivot immediately
     this.orbitRadius = Math.max(MIN_ZOOM * 0.4,
       ((this.targeted.mesh as THREE.Mesh).geometry.boundingSphere?.radius ?? 8) * 4 + 30);
     this.syncCamera();
@@ -751,7 +1301,9 @@ export class CommandMode {
     this.focusedAsteroid = null;
     this.followedDrone   = null;
     this.followedDroneIndex = -1;
+    this.followedDroneWasAirborne = false;
     this.targetPivot.set(0, 0, 0);
+    this.pivot.set(0, 0, 0); // snap pivot immediately
     this.orbitRadius = 140;
     this.orbitPitch  = 0.35;
     this.syncCamera();
@@ -767,18 +1319,82 @@ export class CommandMode {
     }
     this.followedDrone      = drone;
     this.followedDroneIndex = index;
+    this.followedDroneWasAirborne = false; // reset — will be set true once it launches
     this.focusMode          = 'carrier'; // don't conflict with asteroid focus
     this.focusedAsteroid    = null;
     // Zoom in close for a dramatic chase view
     this.orbitRadius = 25;
     this.orbitPitch  = 0.25;
+    // Snap targetPivot and pivot immediately so the camera jumps to the drone
+    this.targetPivot.copy(drone.position);
+    this.pivot.copy(drone.position);
+    this.syncCamera();
     this.showFocusHint(`TRACKING DRONE ${index + 1} · CLICK AGAIN TO RELEASE`);
   }
 
   private stopFollowingDrone(): void {
-    this.followedDrone      = null;
-    this.followedDroneIndex = -1;
+    this.followedDrone            = null;
+    this.followedDroneIndex       = -1;
+    this.followedDroneWasAirborne = false;
     this.showFocusHint('DRONE DOCKED — RELEASED');
+  }
+
+  /**
+   * AI Auto-Targeting spread pass.
+   *
+   * Strategy: divide the alive asteroid set into equal angular sectors
+   * (one sector per asteroid). For each sector pick the richest alive
+   * asteroid. Then distribute all docked drones evenly across those
+   * asteroids — each gets floor(dockedCount / asteroidCount) drones,
+   * with the remainder going to the richest asteroids first.
+   *
+   * This guarantees even spread on every pass regardless of how many
+   * drones are docked or how many asteroids remain.
+   */
+  private runAutoTargetSpread(): void {
+    const drones = this.game.drones;
+    const dockedCount = drones.allDrones.filter(d => d.state === 'DOCKED').length;
+    if (dockedCount === 0) return;
+
+    const aliveAsteroids = this.asteroids.filter(a => a.alive);
+    if (aliveAsteroids.length === 0) return;
+
+    // Build one "best per sector" asteroid list — always divide 360° by asteroid count
+    // so the sector map is stable regardless of docked drone count.
+    const sectors    = aliveAsteroids.length;
+    const sectorSize = (Math.PI * 2) / sectors;
+
+    const sectorBest = new Map<number, Asteroid>();
+    for (const asteroid of aliveAsteroids) {
+      const p    = asteroid.mesh.position;
+      const ang  = Math.atan2(p.x, p.z);
+      const norm = ((ang % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+      const sec  = Math.floor(norm / sectorSize);
+      const existing = sectorBest.get(sec);
+      if (!existing || asteroid.health > existing.health) {
+        sectorBest.set(sec, asteroid);
+      }
+    }
+
+    // Sorted by health descending — richest targets get extra drones
+    const targets = [...sectorBest.values()]
+      .sort((a, b) => b.health - a.health);
+
+    if (targets.length === 0) return;
+
+    // Distribute drones evenly across targets
+    const base  = Math.floor(dockedCount / targets.length);
+    const extra = dockedCount % targets.length; // first `extra` targets get one more
+
+    let queued = 0;
+    for (let i = 0; i < targets.length && queued < dockedCount; i++) {
+      const target = targets[i]!;
+      const alloc  = base + (i < extra ? 1 : 0);
+      for (let j = 0; j < alloc && queued < dockedCount; j++) {
+        if (drones.queueLaunch(target)) queued++;
+        else break; // queue full
+      }
+    }
   }
 
   private showFocusHint(msg: string): void {
@@ -787,7 +1403,7 @@ export class CommandMode {
       hint = document.createElement('div');
       hint.id = 'cmd-focus-hint';
       hint.style.cssText = `
-        position:fixed; top:50%; left:50%; transform:translate(-50%,-50%);
+        position:fixed; bottom:80px; left:50%; transform:translateX(-50%);
         font-family:'Courier New',monospace; font-size:13px; letter-spacing:0.2em;
         color:#00ffcc; text-shadow:0 0 12px #00ffcc; pointer-events:none;
         opacity:1; transition:opacity 1.5s; z-index:100;
@@ -896,10 +1512,12 @@ export class CommandMode {
           if (infoEl) infoEl.textContent += '  →  QUEUED';
         }
       } else if (held) {
-        // Hold — queue another drone every 0.45 s
+        // Hold — queue another drone at the same rate as the gun fires
+        const barrels = this.game.drones.stationCount;
+        const interval = shotIntervalForBarrels(barrels);
         this.launchHoldTimer += delta;
-        if (this.launchHoldTimer >= 0.45) {
-          this.launchHoldTimer -= 0.45;
+        if (this.launchHoldTimer >= interval) {
+          this.launchHoldTimer -= interval;
           this.game.drones.queueLaunch(this.targeted);
         }
       } else {
@@ -914,6 +1532,15 @@ export class CommandMode {
       const docked = this.game.drones.allDrones.filter(d => d.state === 'DOCKED').length;
       for (let i = 0; i < docked; i++) {
         if (!this.game.drones.queueLaunch(this.targeted)) break;
+      }
+    }
+
+    // AI Auto-Targeting: spread drones evenly around the belt — dispatch one wave per second
+    if (this.aiTargetActive) {
+      this.aiTargetTimer += delta;
+      if (this.aiTargetTimer >= 1.0) {
+        this.aiTargetTimer = 0;
+        this.runAutoTargetSpread();
       }
     }
   }
@@ -953,6 +1580,7 @@ export class CommandMode {
     if (goopRateEl) goopRateEl.textContent = goopPerMin > 0 ? `+${goopPerMin}/min` : '—';
 
     this.drawSparklines();
+    this.drawMinimap();
   }
 
   private ratePerMin(events: { t: number; v: number }[]): number {
@@ -1029,12 +1657,121 @@ export class CommandMode {
     ctx.stroke();
   }
 
+  private drawMinimap(): void {
+    const ctx = this.minimapCtx;
+    if (!ctx) return;
+
+    const W = 220, H = 220, CX = W / 2, CY = H / 2;
+    const BELT_R = 1200; // matches CONFIG.asteroidBeltRadius
+    const VIEW_R = BELT_R * 1.25; // world-units visible from centre to edge
+    const scale  = CX / VIEW_R;
+
+    ctx.clearRect(0, 0, W, H);
+
+    // Background
+    ctx.fillStyle = 'rgba(0,6,14,1)';
+    ctx.fillRect(0, 0, W, H);
+
+    // Belt ring guide
+    const beltPx = BELT_R * scale;
+    ctx.beginPath();
+    ctx.arc(CX, CY, beltPx, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(0,80,60,0.18)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // Concentric range rings
+    for (const r of [0.33, 0.66, 1.0]) {
+      ctx.beginPath();
+      ctx.arc(CX, CY, CX * r, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(0,60,50,0.10)';
+      ctx.lineWidth = 0.5;
+      ctx.stroke();
+    }
+
+    // Dead asteroids (dim)
+    for (const a of this.asteroids) {
+      const px = CX + a.mesh.position.x * scale;
+      const py = CY + a.mesh.position.z * scale;
+      if (px < 0 || px > W || py < 0 || py > H) continue;
+      ctx.fillStyle = a.alive ? 'rgba(80,50,20,0.55)' : 'rgba(30,20,10,0.25)';
+      const r = a.alive ? 2.5 : 1.5;
+      ctx.beginPath();
+      ctx.arc(px, py, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Targeted asteroid highlight
+    if (this.targeted?.alive) {
+      const px = CX + this.targeted.mesh.position.x * scale;
+      const py = CY + this.targeted.mesh.position.z * scale;
+      ctx.beginPath();
+      ctx.arc(px, py, 5, 0, Math.PI * 2);
+      ctx.strokeStyle = '#00ffcc';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+
+    // Drones
+    const allDrones = this.game.drones.allDrones;
+    for (const d of allDrones) {
+      if (!d.visible) continue;
+      const px = CX + d.position.x * scale;
+      const py = CY + d.position.z * scale;
+      if (px < -4 || px > W + 4 || py < -4 || py > H + 4) continue;
+
+      const isMining    = d.state === 'MINING';
+      const isLaunch    = d.state === 'ELEVATING' || d.state === 'WARMUP' || d.state === 'LAUNCHING';
+      const isActive    = d.state === 'FLYING_OUT';
+      const isReturning = d.state === 'RETURNING' || d.state === 'LANDING' || d.state === 'UNLOADING';
+
+      let dotColor = 'rgba(30,60,60,0.7)'; // docked
+      if (isLaunch)    dotColor = '#ff8800';
+      if (isActive)    dotColor = '#00ffcc';
+      if (isMining)    dotColor = '#ffaa00';
+      if (isReturning) dotColor = '#0099dd';
+
+      // Glow
+      const grd = ctx.createRadialGradient(px, py, 0, px, py, 4);
+      grd.addColorStop(0, dotColor);
+      grd.addColorStop(1, 'transparent');
+      ctx.beginPath();
+      ctx.arc(px, py, 4, 0, Math.PI * 2);
+      ctx.fillStyle = grd;
+      ctx.fill();
+
+      // Dot
+      ctx.beginPath();
+      ctx.arc(px, py, 1.5, 0, Math.PI * 2);
+      ctx.fillStyle = dotColor;
+      ctx.fill();
+    }
+
+    // Carrier / ship — centre dot
+    ctx.beginPath();
+    ctx.arc(CX, CY, 4, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(0,255,204,0.15)';
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(CX, CY, 2, 0, Math.PI * 2);
+    ctx.fillStyle = '#00ffcc';
+    ctx.fill();
+
+    // Border vignette
+    const vig = ctx.createRadialGradient(CX, CY, CX * 0.6, CX, CY, CX * 1.05);
+    vig.addColorStop(0, 'transparent');
+    vig.addColorStop(1, 'rgba(0,4,10,0.55)');
+    ctx.fillStyle = vig;
+    ctx.fillRect(0, 0, W, H);
+  }
+
   // ── Fleet HUD ─────────────────────────────────────────────────────────
 
   private updateFleetHUD(): void {
     const fleetEl   = document.getElementById('cmd-fleet');
     const summaryEl = document.getElementById('cmd-fleet-summary');
     const countEl   = document.getElementById('cmd-fleet-count');
+    const opsEl     = document.getElementById('cmd-fleet-ops');
     if (!fleetEl) return;
 
     const allDrones = this.game.drones.allDrones;
@@ -1042,36 +1779,77 @@ export class CommandMode {
 
     const total = allDrones.length;
 
-    // ── Summary pills ─────────────────────────────────────────────────────
-    if (summaryEl) {
-      let standby = 0, launching = 0, flying = 0, mining = 0, returning = 0;
-      for (const d of allDrones) {
-        if (d.state === 'DOCKED')                                              standby++;
-        else if (d.state === 'ELEVATING' || d.state === 'WARMUP'
-              || d.state === 'LAUNCHING')                                      launching++;
-        else if (d.state === 'FLYING_OUT')                                     flying++;
-        else if (d.state === 'MINING')                                         mining++;
-        else if (d.state === 'RETURNING' || d.state === 'LANDING'
-              || d.state === 'UNLOADING')                                      returning++;
-      }
-      const pending = this.game.drones.pendingCount;
-      const pills: string[] = [];
-      if (standby   > 0) pills.push(`<span class="fleet-pill p-standby">${standby} STANDBY</span>`);
-      if (launching > 0) pills.push(`<span class="fleet-pill p-launch">${launching} LAUNCH</span>`);
-      if (pending   > 0) pills.push(`<span class="fleet-pill p-standby">${pending} QUEUED</span>`);
-      if (flying    > 0) pills.push(`<span class="fleet-pill p-active">${flying} OUTBOUND</span>`);
-      if (mining    > 0) pills.push(`<span class="fleet-pill p-mining">${mining} MINING</span>`);
-      if (returning > 0) pills.push(`<span class="fleet-pill p-active">${returning} RETURN</span>`);
-      summaryEl.innerHTML = pills.join('');
+    // ── Tally states ──────────────────────────────────────────────────────
+    let standby = 0, launching = 0, flying = 0, mining = 0, returning = 0;
+    for (const d of allDrones) {
+      if      (d.state === 'DOCKED')                                              standby++;
+      else if (d.state === 'ELEVATING' || d.state === 'WARMUP'
+            || d.state === 'LAUNCHING')                                           launching++;
+      else if (d.state === 'FLYING_OUT')                                          flying++;
+      else if (d.state === 'MINING')                                              mining++;
+      else if (d.state === 'RETURNING' || d.state === 'LANDING'
+            || d.state === 'UNLOADING')                                           returning++;
     }
-    if (countEl) countEl.textContent = `(${total})`;
+    const airborne = flying + mining + returning + launching;
 
-    // ── Rebuild DOM only when count changes or follow state changes ───────
-    const expectedCount = allDrones.length;
+    // ── Tier + panel height ───────────────────────────────────────────────
+    // Fixed chrome: header(45) + activity bar(4) + summary pills(38) + grid padding(18)
+    const CHROME_H = 45 + 4 + 38 + 18;
+    const tier = total < 10 ? 'small' : total < 50 ? 'medium' : 'large';
+    const TIER_COLS:  Record<string, number> = { small: 2, medium: 4, large: 6 };
+    const TIER_ROW_H: Record<string, number> = { small: 78, medium: 58, large: 40 };
+    const cols   = TIER_COLS[tier]  ?? 2;
+    const rowH   = TIER_ROW_H[tier] ?? 78;
+    const rows   = Math.ceil(Math.max(total, 1) / cols);
+    const gridH  = rows * rowH;
+    const maxH   = window.innerHeight - 28;
+    const panelH = Math.min(CHROME_H + gridH, maxH);
+    const fp     = document.getElementById('cmd-fleet-section');
+    if (fp && !this.compactFleet) fp.style.height = `${panelH}px`;
+
+    // ── Activity bar ──────────────────────────────────────────────────────
+    // Standby gets at least 1 so the bar is never completely blank
+    const setBar = (id: string, n: number) => {
+      const el = document.getElementById(id);
+      if (el) el.style.flex = String(n);
+    };
+    setBar('fbar-standby',   Math.max(standby, total > 0 ? 0.5 : 0));
+    setBar('fbar-launching',  launching);
+    setBar('fbar-outbound',   flying);
+    setBar('fbar-mining',     mining);
+    setBar('fbar-returning',  returning);
+
+    // ── Header ────────────────────────────────────────────────────────────
+    if (countEl) countEl.textContent = `${total}`;
+    if (opsEl) {
+      const pending = this.game.drones.pendingCount;
+      const parts: string[] = [];
+      if (airborne > 0) parts.push(`${airborne} AIRBORNE`);
+      if (pending  > 0) parts.push(`${pending} QUEUED`);
+      if (standby  > 0 && airborne === 0) parts.push(`${standby} STANDBY`);
+      opsEl.textContent = parts.join('  ·  ');
+    }
+
+    // ── Summary pills ─────────────────────────────────────────────────────
+    const setPill = (id: string, ctId: string, n: number) => {
+      const pill = document.getElementById(id);
+      const ct   = document.getElementById(ctId);
+      if (pill) pill.classList.toggle('hidden', n === 0);
+      if (ct)   ct.textContent = String(n);
+    };
+    setPill('fp-standby', 'fp-ct-standby', standby);
+    setPill('fp-launch',  'fp-ct-launch',  launching);
+    setPill('fp-active',  'fp-ct-active',  flying);
+    setPill('fp-mining',  'fp-ct-mining',  mining);
+    setPill('fp-return',  'fp-ct-return',  returning);
+
+    // ── Tier switch ───────────────────────────────────────────────────────
+    const prevTier = fleetEl.dataset['tier'];
+    if (prevTier !== tier) fleetEl.dataset['tier'] = tier;
+
+    // ── Rebuild DOM when count or tier changes ────────────────────────────
     const currentBadges = fleetEl.querySelectorAll('.dbadge');
-
-    if (currentBadges.length !== expectedCount) {
-      // Full rebuild — wire click listeners
+    if (currentBadges.length !== total || prevTier !== tier) {
       fleetEl.innerHTML = '';
       allDrones.forEach((d, i) => {
         const badge = document.createElement('div');
@@ -1080,51 +1858,50 @@ export class CommandMode {
         badge.innerHTML = `
           <div class="d-name">${d.callsign}</div>
           <div class="d-state"></div>
+          <div class="d-bar-track"><div class="d-bar-fill" style="width:0%"></div></div>
           <div class="d-cargo"></div>
-          <div class="d-cap"></div>
         `;
         badge.addEventListener('click', () => this.followDrone(d, i));
         fleetEl.appendChild(badge);
       });
     }
 
-    // Update badge content and classes each frame
+    // ── Update badge content each frame ───────────────────────────────────
     const badges = fleetEl.querySelectorAll<HTMLElement>('.dbadge');
     allDrones.forEach((d, i) => {
       const badge = badges[i];
       if (!badge) return;
 
-      const isMining   = d.state === 'MINING';
-      const isLaunch   = d.state === 'ELEVATING' || d.state === 'WARMUP' || d.state === 'LAUNCHING';
-      const isActive   = d.state === 'FLYING_OUT' || d.state === 'RETURNING'
-                      || d.state === 'LANDING'    || d.state === 'UNLOADING';
-      const isFollowed = this.followedDroneIndex === i;
+      const isMining    = d.state === 'MINING';
+      const isLaunch    = d.state === 'ELEVATING' || d.state === 'WARMUP' || d.state === 'LAUNCHING';
+      const isActive    = d.state === 'FLYING_OUT';
+      const isReturning = d.state === 'RETURNING' || d.state === 'LANDING' || d.state === 'UNLOADING';
+      const isDocked    = d.state === 'DOCKED';
+      const isFollowed  = this.followedDroneIndex === i;
 
       badge.className = 'dbadge'
-        + (isMining   ? ' mining'   : '')
-        + (isLaunch   ? ' launch'   : '')
-        + (isActive   ? ' active'   : '')
-        + (isFollowed ? ' followed' : '');
+        + (isDocked    ? ' docked'    : '')
+        + (isMining    ? ' mining'    : '')
+        + (isLaunch    ? ' launch'    : '')
+        + (isActive    ? ' active'    : '')
+        + (isReturning ? ' returning' : '')
+        + (isFollowed  ? ' followed'  : '');
 
-      const cap    = Math.round(d.stats.capacity);
-      const ore    = Math.floor(d.oreAmount);
-      const pct    = Math.round((ore / cap) * 100);
-      // Compact bar: 8 chars when fleet is large, 10 otherwise
-      const barLen = total > 30 ? 6 : total > 15 ? 8 : 10;
-      const filled = Math.min(barLen, Math.max(0, Math.round((pct / 100) * barLen)));
-      const bar    = '█'.repeat(filled) + '░'.repeat(barLen - filled);
+      const cap = Math.round(d.stats.capacity);
+      const ore = Math.floor(d.oreAmount);
+      const pct = cap > 0 ? Math.round((ore / cap) * 100) : 0;
 
       const stateLabel: Record<string, string> = {
-        DOCKED: 'DOCKED', ELEVATING: 'ELEV↑', WARMUP: 'WARM', LAUNCHING: 'BOOST!',
-        FLYING_OUT: 'OUT', MINING: 'MINE',
-        RETURNING: 'RTN', LANDING: 'LND', UNLOADING: 'UNLOD',
+        DOCKED: 'DOCKED', ELEVATING: 'ELEV', WARMUP: 'WARM',
+        LAUNCHING: 'BOOST', FLYING_OUT: 'OUTBOUND',
+        MINING: 'MINING', RETURNING: 'RTN', LANDING: 'LAND', UNLOADING: 'UNLOD',
       };
 
-      badge.querySelector('.d-name')!.textContent  = isFollowed
-        ? `◉ ${d.callsign}` : d.callsign;
+      const nameDisplay = tier === 'large' ? d.callsign.slice(0, 5) : d.callsign;
+      badge.querySelector('.d-name')!.textContent  = isFollowed ? `* ${nameDisplay}` : nameDisplay;
       badge.querySelector('.d-state')!.textContent = stateLabel[d.state] ?? d.state;
-      badge.querySelector('.d-cargo')!.textContent = `${bar} ${pct}%`;
-      badge.querySelector('.d-cap')!.textContent   = `${ore}/${cap} ore`;
+      (badge.querySelector('.d-bar-fill') as HTMLElement).style.width = `${pct}%`;
+      badge.querySelector('.d-cargo')!.textContent = ore > 0 ? `${ore}/${cap}` : '';
     });
   }
 }

@@ -13,9 +13,9 @@ export const RESOURCE_LABELS: Record<string, string> = {
 
 export const DRONE_STATES = [
   'DOCKED',
-  'ELEVATING',  // rising on elevator from below deck
-  'WARMUP',     // on catapult pad, engines spooling up
-  'LAUNCHING',  // catapult boost — blasting down the deck to the bow
+  'ELEVATING',  // legacy — immediately transitions to FLYING_OUT
+  'WARMUP',     // legacy — immediately transitions to FLYING_OUT
+  'LAUNCHING',  // legacy — immediately transitions to FLYING_OUT
   'FLYING_OUT', 'MINING', 'RETURNING', 'LANDING', 'UNLOADING',
 ] as const;
 export type DroneState = typeof DRONE_STATES[number];
@@ -66,23 +66,17 @@ export const CARRIER = {
   SLOT_Z_START:   42,
   SLOT_Z_SPACING:  8,
 
-  // ── Launch station catapult pads — grid layout ──────────────────────────
-  // Stations are arranged in a grid across the bow half of the flight deck.
-  //   Columns: STATION_COLS across X, centred on 0, spaced STATION_COL_PITCH apart.
-  //   Rows:    STATION_ROWS along -Z (bow direction), starting at STATION_Z_FIRST.
-  // Given station index i:
-  //   col = i % STATION_COLS
-  //   row = Math.floor(i / STATION_COLS)
-  //   x   = (col - (STATION_COLS-1)/2) * STATION_COL_PITCH
-  //   z   = STATION_Z_FIRST - row * STATION_ROW_PITCH
-  STATION_COLS:       7,    // stations per row   (X span: -12..+12)
-  STATION_COL_PITCH:  4,    // horizontal spacing (units)
-  STATION_ROWS:      11,    // rows toward bow    (Z span: -5..-45)
-  STATION_ROW_PITCH:  4,    // row-to-row depth spacing
-  STATION_Z_FIRST:   -5,    // Z of the stern-most row (closest to island)
-  MAX_STATIONS:      77,    // STATION_COLS × STATION_ROWS
-  DECK_Y:             6.4,  // top of deck surface (same as RUNWAY_L_Y)
-  ELEVATOR_BOTTOM_Y:  2.8,  // drone hidden below deck bottom (~4.3)
+  // ── Minigun launcher layout ─────────────────────────────────────────────
+  // Up to 6 minigun units mounted under the keel, spaced along Z.
+  // Each unit has 6 barrels in a ring. Drones fire instantly straight toward bow (-Z).
+  STATION_COLS:       1,    // single column (one gun per index)
+  STATION_COL_PITCH:  5,    // unused (single column)
+  STATION_ROWS:       6,    // max 6 minigun units
+  STATION_ROW_PITCH:  5,    // Z spacing between units (matches GUN_Z_SPACING in LaunchStation)
+  STATION_Z_FIRST:   -18,   // Z of first (bow-most) unit (matches GUN_Z_FIRST in LaunchStation)
+  MAX_STATIONS:       6,    // max minigun units
+  DECK_Y:             6.4,  // top of deck surface (kept for other systems)
+  ELEVATOR_BOTTOM_Y:  2.8,  // legacy (kept for compatibility)
 } as const;
 
 export const LAYER = {

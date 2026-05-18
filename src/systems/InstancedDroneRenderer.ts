@@ -1,13 +1,15 @@
 /**
- * InstancedDroneRenderer.ts — Renders the entire drone fleet in 2 draw calls.
+ * InstancedDroneRenderer.ts — Renders the entire drone fleet.
  *
- * Performance contract:
- *   • ONE InstancedMesh for all drone bodies      (pre-allocated MAX_DRONES)
- *   • ONE InstancedMesh for all afterburner cones (pre-allocated MAX_DRONES)
- *   • ONE pool of Line objects for mining lasers  (capped at MAX_LASERS)
- *   • ZERO PointLights — glow is additive-blended geometry only
+ * Draw calls:
+ *   • ONE InstancedMesh — drone bodies
+ *   • ONE Points        — engine trail dots (ring-buffer, additive)
+ *   • ONE Line pool     — mining lasers (max MAX_LASERS)
  *
- * Call update(drones) once per frame from DroneFleetManager.
+ * Engine plume cones are NOT rendered here — they live on LaunchStation
+ * as muzzle-flash meshes so they look like guns firing.
+ *
+ * No PointLights. No per-drone scene objects. No glow spheres.
  */
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
@@ -15,9 +17,11 @@ import type { SceneManager } from '@/core/SceneManager';
 import type { Drone }        from '@/entities/Drone';
 
 const MAX_DRONES = 2048;
-const MAX_LASERS = 64;   // max simultaneously visible mining lasers
+const MAX_LASERS = 64;
+const TRAIL_LEN  = 12;   // position history steps per drone
+const TRAIL_FADE = 0.7;  // brightest trail opacity (decays toward 0 at oldest)
 
-/** Body tint per state — gives at-a-glance fleet status at any zoom level. */
+/** Body tint per state. */
 const STATE_TINT: Record<string, number> = {
   DOCKED:     0x0d1e2e,
   ELEVATING:  0x1a3a88,
@@ -30,80 +34,98 @@ const STATE_TINT: Record<string, number> = {
   UNLOADING:  0x0d1e1e,
 };
 
-// ── Module-level scratch objects — zero per-frame allocation ───────────────
+/** Trail colour per state — only for airborne drones. */
+const TRAIL_COLOR: Record<string, number> = {
+  ELEVATING:  0x4466ff,
+  WARMUP:     0xff6600,
+  LAUNCHING:  0x88ccff,
+  FLYING_OUT: 0x00ffcc,
+  MINING:     0xffaa00,
+  RETURNING:  0x0099dd,
+  LANDING:    0x2266aa,
+  UNLOADING:  0x00ffcc,
+};
+
+// Scratch — zero per-frame allocation
 const _dummy  = new THREE.Object3D();
 const _color  = new THREE.Color();
-const _offset = new THREE.Vector3();
+const _nozzle = new THREE.Vector3(); // world-space nozzle position
 
 export class InstancedDroneRenderer {
-  private readonly bodyMesh: THREE.InstancedMesh;
-  private readonly coneMesh: THREE.InstancedMesh;
-  private readonly laserPool: THREE.Line[];
+  private readonly bodyMesh:   THREE.InstancedMesh;
+  private readonly laserPool:  THREE.Line[];
+
+  // Trail — single Points object, ring-buffer per drone
+  private readonly trailPoints: THREE.Points;
+  private readonly trailPos:    Float32Array; // x,y,z per point
+  private readonly trailCol:    Float32Array; // r,g,b per point (brightness encodes alpha)
+  private readonly trailHead:   Int32Array;   // ring-buffer write head per drone
+  private readonly trailBuf:    Float32Array; // MAX_DRONES × TRAIL_LEN × 3
 
   constructor(scene: SceneManager) {
-    // ── Drone bodies — merged geometry, one draw call for the whole fleet ──
-    const bodyGeo = buildDroneGeo();
+    // ── Bodies ────────────────────────────────────────────────────────────────
     const bodyMat = new THREE.MeshStandardMaterial({ roughness: 0.35, metalness: 0.9 });
-    this.bodyMesh = new THREE.InstancedMesh(bodyGeo, bodyMat, MAX_DRONES);
+    this.bodyMesh = new THREE.InstancedMesh(buildDroneGeo(), bodyMat, MAX_DRONES);
     this.bodyMesh.count = 0;
     this.bodyMesh.castShadow    = false;
     this.bodyMesh.receiveShadow = false;
-    this.bodyMesh.frustumCulled = false; // let our own visibility logic handle it
+    this.bodyMesh.frustumCulled = false;
     this.bodyMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     scene.add('command', this.bodyMesh);
 
-    // ── Afterburner cones — additive blending: black = invisible, bright = on ─
-    const coneGeo = new THREE.ConeGeometry(0.52, 7.0, 6); // 6-sided = cheap
-    coneGeo.rotateX(Math.PI / 2);
-    const coneMat = new THREE.MeshBasicMaterial({
-      color:    0xffffff,           // tint overridden per-instance via instanceColor
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      transparent: true,
-    });
-    this.coneMesh = new THREE.InstancedMesh(coneGeo, coneMat, MAX_DRONES);
-    this.coneMesh.count = 0;
-    this.coneMesh.castShadow    = false;
-    this.coneMesh.receiveShadow = false;
-    this.coneMesh.frustumCulled = false;
-    this.coneMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    scene.add('command', this.coneMesh);
+    // ── Engine trail ──────────────────────────────────────────────────────────
+    const totalPts   = MAX_DRONES * TRAIL_LEN;
+    this.trailPos    = new Float32Array(totalPts * 3);
+    this.trailCol    = new Float32Array(totalPts * 3);
+    this.trailHead   = new Int32Array(MAX_DRONES).fill(0);
+    this.trailBuf    = new Float32Array(MAX_DRONES * TRAIL_LEN * 3);
 
-    // ── Mining laser pool ──────────────────────────────────────────────────
+    const trailGeo = new THREE.BufferGeometry();
+    trailGeo.setAttribute('position', new THREE.BufferAttribute(this.trailPos, 3));
+    trailGeo.setAttribute('color',    new THREE.BufferAttribute(this.trailCol, 3));
+
+    this.trailPoints = new THREE.Points(trailGeo, new THREE.PointsMaterial({
+      size:            2.8,
+      sizeAttenuation: true,
+      vertexColors:    true,
+      blending:        THREE.AdditiveBlending,
+      depthWrite:      false,
+      transparent:     true,
+    }));
+    this.trailPoints.frustumCulled = false;
+    scene.add('command', this.trailPoints);
+
+    // ── Mining laser pool ─────────────────────────────────────────────────────
     this.laserPool = [];
     for (let i = 0; i < MAX_LASERS; i++) {
       const geo  = new THREE.BufferGeometry().setFromPoints([
         new THREE.Vector3(), new THREE.Vector3(),
       ]);
-      const line = new THREE.Line(
-        geo,
+      const line = new THREE.Line(geo,
         new THREE.LineBasicMaterial({ color: 0x00ffff, transparent: true, opacity: 0.75 }),
       );
-      line.visible        = false;
-      line.frustumCulled  = false;
+      line.visible       = false;
+      line.frustumCulled = false;
       scene.add('command', line);
       this.laserPool.push(line);
     }
   }
 
-  /** Called once per frame after all Drone.update() calls have run. */
   update(drones: Drone[]): void {
     const n = drones.length;
     this.bodyMesh.count = n;
-    this.coneMesh.count = n;
 
     let laserIdx = 0;
 
     for (let i = 0; i < n; i++) {
       const d = drones[i]!;
 
-      // ── Body ────────────────────────────────────────────────────────────
+      // ── Body ─────────────────────────────────────────────────────────────────
       if (d.visible) {
         _dummy.position.copy(d.position);
         _dummy.quaternion.copy(d.quaternion);
         _dummy.scale.setScalar(d.visualScale);
       } else {
-        // Push off-screen; zero scale avoids any fragment work
         _dummy.position.set(0, -99999, 0);
         _dummy.quaternion.identity();
         _dummy.scale.setScalar(0.0001);
@@ -113,29 +135,42 @@ export class InstancedDroneRenderer {
       _color.setHex(STATE_TINT[d.state] ?? 0x223344);
       this.bodyMesh.setColorAt(i, _color);
 
-      // ── Afterburner cone ─────────────────────────────────────────────────
-      // With additive blending, colour (0,0,0) = invisible — no material swap needed.
-      if (d.visible && d.afterburnerOpacity > 0.01) {
-        // Offset the cone to the engine nozzle position in world space
-        _offset.set(0, 0, 1.6).applyQuaternion(d.quaternion);
-        _dummy.position.copy(d.position).add(_offset);
-        _dummy.quaternion.copy(d.quaternion);
-        _dummy.scale.set(d.afterburnerScaleXY, d.afterburnerScaleXY, d.afterburnerScaleZ);
-        _dummy.updateMatrix();
-        this.coneMesh.setMatrixAt(i, _dummy.matrix);
-        _color.setHex(d.afterburnerColorHex);
-        _color.multiplyScalar(d.afterburnerOpacity); // dim → fade
-        this.coneMesh.setColorAt(i, _color);
-      } else {
-        _dummy.position.set(0, -99999, 0);
-        _dummy.scale.setScalar(0.0001);
-        _dummy.updateMatrix();
-        this.coneMesh.setMatrixAt(i, _dummy.matrix);
-        _color.set(0, 0, 0);
-        this.coneMesh.setColorAt(i, _color);
+      // ── Trail — record nozzle position ────────────────────────────────────────
+      const isAirborne = d.visible && d.state !== 'DOCKED';
+      if (isAirborne) {
+        // Sample from nozzle so the trail flows out of the engine correctly
+        _nozzle.set(0, 0, -1.2).applyQuaternion(d.quaternion).add(d.position);
+        const head = this.trailHead[i]!;
+        const base = (i * TRAIL_LEN + head) * 3;
+        this.trailBuf[base]     = _nozzle.x;
+        this.trailBuf[base + 1] = _nozzle.y;
+        this.trailBuf[base + 2] = _nozzle.z;
+        this.trailHead[i] = (head + 1) % TRAIL_LEN;
       }
 
-      // ── Mining laser ─────────────────────────────────────────────────────
+      // ── Trail — write to Points buffer ────────────────────────────────────────
+      _color.setHex(TRAIL_COLOR[d.state] ?? 0x00ffcc);
+      const head = this.trailHead[i]!;
+      for (let t = 0; t < TRAIL_LEN; t++) {
+        // t=0 → newest sample (head-1 wrap), t=TRAIL_LEN-1 → oldest
+        const slot    = (head - 1 - t + TRAIL_LEN * 2) % TRAIL_LEN;
+        const bufBase = (i * TRAIL_LEN + slot) * 3;
+        const ptBase  = (i * TRAIL_LEN + t)    * 3;
+
+        // Quadratic fade: bright at nozzle, zero at tail
+        const fade = isAirborne
+          ? TRAIL_FADE * Math.pow(1 - t / TRAIL_LEN, 2)
+          : 0;
+
+        this.trailPos[ptBase]     = this.trailBuf[bufBase]!;
+        this.trailPos[ptBase + 1] = this.trailBuf[bufBase + 1]!;
+        this.trailPos[ptBase + 2] = this.trailBuf[bufBase + 2]!;
+        this.trailCol[ptBase]     = _color.r * fade;
+        this.trailCol[ptBase + 1] = _color.g * fade;
+        this.trailCol[ptBase + 2] = _color.b * fade;
+      }
+
+      // ── Mining laser ──────────────────────────────────────────────────────────
       if (d.laserVisible && laserIdx < this.laserPool.length) {
         const line = this.laserPool[laserIdx++]!;
         line.visible = true;
@@ -146,24 +181,24 @@ export class InstancedDroneRenderer {
       }
     }
 
-    // Hide unused laser pool slots
     for (let i = laserIdx; i < this.laserPool.length; i++) {
       this.laserPool[i]!.visible = false;
     }
 
     this.bodyMesh.instanceMatrix.needsUpdate = true;
     if (this.bodyMesh.instanceColor) this.bodyMesh.instanceColor.needsUpdate = true;
-    this.coneMesh.instanceMatrix.needsUpdate = true;
-    if (this.coneMesh.instanceColor) this.coneMesh.instanceColor.needsUpdate = true;
+
+
+    const trailGeo = this.trailPoints.geometry;
+    (trailGeo.attributes['position'] as THREE.BufferAttribute).needsUpdate = true;
+    (trailGeo.attributes['color']    as THREE.BufferAttribute).needsUpdate = true;
   }
 
   dispose(): void {
     this.bodyMesh.geometry.dispose();
-    this.coneMesh.geometry.dispose();
+    this.trailPoints.geometry.dispose();
   }
 }
-
-// ── Drone geometry helper ──────────────────────────────────────────────────
 
 function buildDroneGeo(): THREE.BufferGeometry {
   const body = new THREE.BoxGeometry(1.0, 0.35, 2.4);
@@ -175,6 +210,5 @@ function buildDroneGeo(): THREE.BufferGeometry {
   pod.applyMatrix4(new THREE.Matrix4().makeRotationX(Math.PI / 2));
   pod.applyMatrix4(new THREE.Matrix4().makeTranslation(0, 0, 1.15));
 
-  const merged = mergeGeometries([body, wing, pod]);
-  return merged ?? body; // fallback to body-only if merge fails
+  return mergeGeometries([body, wing, pod]) ?? body;
 }

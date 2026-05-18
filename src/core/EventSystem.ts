@@ -51,7 +51,11 @@ export interface GameEvents extends EventMap {
   'upgrade:purchased':  { upgradeId: string };
   'fabrication:start':  { recipeId: string; duration: number };
   'fabrication:done':   { recipeId: string };
-  'refinery:tick':      { goopGained: number };
+  'refinery:tick':      { goopGained: number; refineryCount?: number };
+  'refinery:added':     { count: number };
+  'refinery:upgraded':  { index: number; level: number };
+  'refinery:active':    { index: number };
+  'refinery:idle':      { index: number; goopGained: number };
   'speech:queue':       { line: string; priority: number };
   'game:save':          Record<string, never>;
   'game:load':          Record<string, never>;

@@ -105,10 +105,8 @@ export class NotificationSystem {
       this.push(`Fabricated: ${recipeId.replace(/_/g, ' ')}`, 'fab', 5);
     });
 
-    globalEvents.on('refinery:tick', ({ goopGained }) => {
-      if (goopGained >= 10) {
-        this.push(`Refinery: +${Math.round(goopGained)} goop`, 'resource', 3);
-      }
+    globalEvents.on('refinery:added', ({ count }) => {
+      this.push(`Refinery #${count} constructed on deck`, 'upgrade', 5);
     });
 
     globalEvents.on('drone:docked', ({ droneId }) => {

@@ -61,6 +61,9 @@ export class Game {
   public saveManager!:  SaveManager;
   public pauseMenu!:    PauseMenu;
 
+  /** True while save data is being restored — suppresses cosmetic side-effects. */
+  public isRestoring = false;
+
   constructor(canvas: HTMLCanvasElement) {
     this.canvas  = canvas;
     this.scene   = new SceneManager(canvas);
@@ -127,6 +130,9 @@ export class Game {
     this.interiorMode = new InteriorMode(this);
     this.commandMode  = new CommandMode(this);
     this.modeSwitcher = new ModeSwitcher(this, this.interiorMode, this.commandMode);
+
+    // Spawn the one refinery that RefinerySystem starts with
+    this.commandMode.addRefineryBuilding();
 
     // Start directly in command (exterior) view
     this.currentMode = 'command';

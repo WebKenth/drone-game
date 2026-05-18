@@ -5,12 +5,14 @@
 import { globalEvents }    from '@/core/EventSystem';
 import type { ResourceSystem } from './ResourceSystem';
 import type { System }     from '@/types/System';
-import { UPGRADE_IDS }     from '@/constants';
+import { UPGRADE_IDS, CARRIER }     from '@/constants';
 import type { UpgradeDefinition } from '@/types/System';
 import type { Game }       from '@/core/Game';
 
 export class UpgradeSystem implements System {
   private readonly purchased = new Set<string>();
+  /** Purchase count per upgrade id — increments on every purchase including repeatable ones. */
+  private readonly purchaseCounts = new Map<string, number>();
   private readonly resources: ResourceSystem;
   public  definitions: UpgradeDefinition[] = [];
 
@@ -35,17 +37,56 @@ export class UpgradeSystem implements System {
     if (!def) return false;
     if (!this.resources.spend(def.costs as Record<string, number>)) return false;
     this.purchased.add(id);
+    this.purchaseCounts.set(id, (this.purchaseCounts.get(id) ?? 0) + 1);
     def.onPurchase(game);
     globalEvents.emit('upgrade:purchased', { upgradeId: id });
     return true;
+  }
+
+  /** How many times a given upgrade has been purchased. */
+  getPurchaseCount(id: string): number {
+    return this.purchaseCounts.get(id) ?? 0;
   }
 
   getUnlocked(): string[] {
     return [...this.purchased];
   }
 
-  loadUnlocked(ids: string[]): void {
-    ids.forEach(id => this.purchased.add(id));
+  /** Returns a plain object mapping upgrade id → purchase count. Used for saving. */
+  getPurchaseCounts(): Record<string, number> {
+    return Object.fromEntries(this.purchaseCounts);
+  }
+
+  /**
+   * Restore upgrade state from saved purchase counts.
+   * Replays each upgrade's onPurchase exactly N times with no cost deduction
+   * and no 'upgrade:purchased' events (silent restore).
+   * Handles both repeatable upgrades (re-enabled mid-replay) and one-shots.
+   */
+  restoreFromCounts(counts: Record<string, number>, game: Game): void {
+    for (const [id, count] of Object.entries(counts)) {
+      if (!count || count <= 0) continue;
+      const def = this.definitions.find(d => d.id === id);
+      if (!def) continue;
+      for (let i = 0; i < count; i++) {
+        // Add to purchased so the def can delete it (repeatable) or keep it (one-shot)
+        this.purchased.add(id);
+        this.purchaseCounts.set(id, (this.purchaseCounts.get(id) ?? 0) + 1);
+        def.onPurchase(game);
+        // After onPurchase, repeatable upgrades will have deleted themselves —
+        // that's fine, the loop keeps going for the next iteration.
+      }
+    }
+  }
+
+  loadUnlocked(ids: string[], game?: Game): void {
+    ids.forEach(id => {
+      this.purchased.add(id);
+      if (game) {
+        const def = this.definitions.find(d => d.id === id);
+        if (def?.reapplyOnLoad) def.onPurchase(game);
+      }
+    });
   }
 
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -97,12 +138,32 @@ export class UpgradeSystem implements System {
       },
       {
         id: 'refinery_efficiency',
-        name: '⚗️ Refinery Overhaul',
-        description: 'Increase refinery yield by +10%. Each unit of raw ore produces more goop.',
+        name: (g) => g.refinery.canBuildMore
+          ? '⚗️ Build Refinery'
+          : `⬆ Upgrade Refinery #${g.refinery.nextUpgradeIndex + 1}`,
+        description: (g) => {
+          if (g.refinery.canBuildMore) {
+            return `Construct refinery #${g.refinery.count + 1} on the carrier deck. `
+              + `Each refinery processes 10 ore/s independently.`;
+          }
+          const idx = g.refinery.nextUpgradeIndex;
+          if (idx === -1) return 'All refineries are fully upgraded.';
+          return `Upgrade refinery #${idx + 1} to the next level. `
+            + `Higher levels produce more goop per cycle.`;
+        },
         costs: { goop: 450 },
         onPurchase: (g) => {
-          g.refinery.boostRate(2);
-          this.purchased.delete('refinery_efficiency');
+          if (g.refinery.canBuildMore) {
+            g.refinery.addRefinery(g.isRestoring);
+            g.commandMode.addRefineryBuilding();
+          } else {
+            const idx = g.refinery.upgradeNextRefinery(g.isRestoring);
+            if (idx !== -1) g.commandMode.upgradeRefineryBuilding(idx);
+          }
+          // Re-enable unless every refinery is at max level and the cap is full
+          if (g.refinery.canBuildMore || g.refinery.canUpgradeMore) {
+            this.purchased.delete('refinery_efficiency');
+          }
         },
       },
       {
@@ -110,6 +171,7 @@ export class UpgradeSystem implements System {
         name: '🤖 AI Core',
         description: 'Install an autonomous launch AI. Drones auto-dispatch to any targeted asteroid without manual input.',
         costs: { goop: 1000 },
+        reapplyOnLoad: true,
         onPurchase: (g) => {
           g.commandMode.aiCoreActive = true;
           // One-time purchase — stays in purchased set
@@ -117,17 +179,32 @@ export class UpgradeSystem implements System {
       },
       {
         id: 'build_launch_station',
-        name: '🚀 Construct Launch Station',
-        description: 'Build an additional catapult station on the flight deck. Stack up to 77 for simultaneous mass-launches.',
+        name: '🔫 Additional Launch Barrel',
+        description: 'Mount another minigun barrel cluster under the keel. Each unit fires drones instantly. Stack up to 6 for simultaneous mass-launches.',
         costs: { goop: 1200 },
         onPurchase: (g) => {
           const added = g.drones.addStation();
           if (!added) {
-            // Already at cap — refund the cost
+            // Already at 6 barrels — refund and do NOT re-enable
             g.resources.add('goop', 1200);
+            return;
           }
-          // Always allow re-purchasing to build all stations
-          this.purchased.delete('build_launch_station');
+          // Under cap — allow purchasing again for the next barrel
+          if (g.drones.stationCount < CARRIER.MAX_STATIONS) {
+            this.purchased.delete('build_launch_station');
+          }
+        },
+      },
+      {
+        id: 'ai_auto_target',
+        name: '🎯 AI Auto-Targeting',
+        description: 'Install autonomous targeting AI. Drones are spread evenly around the asteroid belt — no manual targeting needed.',
+        costs: { goop: 2000 },
+        requires: ['ai_core'],
+        reapplyOnLoad: true,
+        onPurchase: (g) => {
+          g.commandMode.aiTargetActive = true;
+          // One-time purchase — stays in purchased set
         },
       },
     ];

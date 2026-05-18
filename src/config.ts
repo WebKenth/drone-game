@@ -26,7 +26,7 @@ export const CONFIG = {
   droneTaxiSpeed:        10,   // units/sec along runway
 
   // ── Refinery ─────────────────────────────────────────────────────────────
-  refineryConversionRate: 0.5, // rawOre → goop (1 ore = 0.5 goop)
+  refineryConversionRate: 2.0, // rawOre → goop (1 ore = 2 goop)
   refineryTickInterval:   2.0,  // seconds between ticks
 
   // ── Fabrication ──────────────────────────────────────────────────────────

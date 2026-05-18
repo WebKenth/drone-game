@@ -20,6 +20,19 @@ import { CONFIG }                  from '@/config';
 import { CARRIER }                 from '@/constants';
 import type { System }             from '@/types/System';
 
+/** Returns fire interval in seconds for a given barrel count.
+ *  1 barrel → 0.55 s (slow single-shot feel)
+ *  6 barrels → 0.05 s (minigun spew)
+ *  Interpolated exponentially so every upgrade feels meaningful.
+ */
+export function shotIntervalForBarrels(barrelCount: number): number {
+  const MIN_INTERVAL = 0.05; // 6 barrels
+  const MAX_INTERVAL = 0.55; // 1 barrel
+  const t = Math.max(0, Math.min(1, (barrelCount - 1) / 5)); // 0..1
+  // Exponential ease: fast curve so mid-upgrades feel punchy
+  return MAX_INTERVAL * Math.pow(MIN_INTERVAL / MAX_INTERVAL, t);
+}
+
 export class DroneFleetManager implements System {
   private readonly scene:     SceneManager;
   private readonly resources: ResourceSystem;
@@ -37,6 +50,9 @@ export class DroneFleetManager implements System {
   /** Asteroids known to CommandMode (for auto-assign). */
   public asteroids: Asteroid[] = [];
 
+  /** Accumulated time since last shot fired — rate-limits the dispatch loop. */
+  private shotTimer = 0;
+
   constructor(scene: SceneManager, resources: ResourceSystem) {
     this.scene     = scene;
     this.resources = resources;
@@ -53,15 +69,25 @@ export class DroneFleetManager implements System {
 
   // ── Public API ────────────────────────────────────────────────────────────
 
-  /** Build a new launch station (up to CARRIER.MAX_STATIONS). Returns false when full. */
+  /**
+   * First call: creates the single gun (1 barrel).
+   * Subsequent calls: add one barrel to the existing gun (up to 6).
+   */
   addStation(): boolean {
-    if (this.stations.length >= CARRIER.MAX_STATIONS) return false;
-    this.stations.push(new LaunchStation(this.scene, this.stations.length));
-    globalEvents.emit('station:built', { index: this.stations.length - 1 });
-    return true;
+    if (this.stations.length === 0) {
+      this.stations.push(new LaunchStation(this.scene, 0));
+      globalEvents.emit('station:built', { index: 0 });
+      return true;
+    }
+    // Single gun — add a barrel instead of a new station
+    const gun = this.stations[0]!;
+    const added = gun.addBarrel();
+    if (added) globalEvents.emit('station:built', { index: gun.barrelCount - 1 });
+    return added;
   }
 
-  get stationCount(): number { return this.stations.length; }
+  /** Barrel count on the single gun (1–6). */
+  get stationCount(): number { return this.stations[0]?.barrelCount ?? 0; }
   get stationMax(): number   { return CARRIER.MAX_STATIONS; }
 
   /** Build a new drone (free — cost deducted upstream by UpgradeSystem). */
@@ -124,23 +150,27 @@ export class DroneFleetManager implements System {
   // ── System update ─────────────────────────────────────────────────────────
 
   update(delta: number, _elapsed: number): void {
-    // ── Dispatch pending targets to idle stations ─────────────────────────
-    for (const station of this.stations) {
-      if (!station.isIdle || this.pendingQueue.length === 0) continue;
-
-      // Find a DOCKED (available) drone
-      const drone = this.allDrones.find(d => d.state === 'DOCKED');
-      if (!drone) break; // no drones ready — wait
-
-      // Pop next alive target (skip dead asteroids)
-      let target: Asteroid | undefined;
-      while (this.pendingQueue.length > 0) {
-        const candidate = this.pendingQueue.shift()!;
-        if (candidate.alive) { target = candidate; break; }
+    // ── Dispatch pending targets to the gun — rate-limited ────────────────
+    // One drone fires per interval tick; interval shrinks as barrels increase.
+    const gun = this.stations[0];
+    if (gun && this.pendingQueue.length > 0) {
+      this.shotTimer += delta;
+      const interval = shotIntervalForBarrels(gun.barrelCount);
+      while (this.shotTimer >= interval && this.pendingQueue.length > 0) {
+        this.shotTimer -= interval;
+        const drone = this.allDrones.find(d => d.state === 'DOCKED');
+        if (!drone) break;
+        let target: Asteroid | undefined;
+        while (this.pendingQueue.length > 0) {
+          const candidate = this.pendingQueue.shift()!;
+          if (candidate.alive) { target = candidate; break; }
+        }
+        if (!target) break;
+        gun.assign(drone, target);
       }
-      if (!target) break;
-
-      station.assign(drone, target);
+    } else {
+      // Bleed the timer down when queue is empty so it doesn't pre-fire on refill
+      this.shotTimer = 0;
     }
 
     for (const station of this.stations) station.update(delta);

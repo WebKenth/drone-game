@@ -11,7 +11,7 @@ export class PauseMenu {
   constructor(game: Game) {
     this.game = game;
     this.el   = this.build();
-    document.getElementById('ui-root')!.appendChild(this.el);
+    document.body.appendChild(this.el);
   }
 
   // ── Public ────────────────────────────────────────────────────────────────
@@ -101,6 +101,7 @@ export class PauseMenu {
     style.textContent = `
       #pause-menu {
         position:fixed; inset:0; z-index:9000;
+        pointer-events:all;
         background:rgba(0,4,12,0.82);
         backdrop-filter:blur(6px);
         display:flex; align-items:center; justify-content:center;
